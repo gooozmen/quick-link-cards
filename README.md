@@ -18,7 +18,8 @@ Each card shows the site image (on top, never cropped), favicon, title, descript
 - Works in **Live Preview** and **Reading view**, on desktop and mobile.
 - The card **stays visible when the cursor reaches its line** (optional: collapse to source instead).
 - Three display modes: *Minimal* (favicon + address), *Full* (title, description, address), *Site data only*.
-- YouTube and YouTube Shorts thumbnails, redirect-following for short links (`pin.it`, etc.).
+- Finds a preview image even when a page has no `og:image`: retries as a link-preview bot, reads JSON-LD, video posters and lazy-loaded page images, YouTube/Shorts, Yandex Video, Instagram and Threads thumbnails; follows short-link redirects (`pin.it`, etc.).
+- Images that a CDN refuses to show directly are downloaded by the plugin and kept in memory.
 - Titles, descriptions and favicons are cached **in memory only** — nothing is written to disk, and the cache is cleared when Obsidian closes.
 - Command: **Refresh link previews in current note**.
 - Interface in English and Russian (follows Obsidian's language).
@@ -48,6 +49,10 @@ npm install
 npm run dev     # watch mode
 npm run build   # production build -> main.js
 ```
+
+## Credits
+
+Several metadata techniques (link-preview User-Agent fallbacks, charset detection, image fallbacks, Instagram/Threads oEmbed) are adapted from [Link Card Preview](https://github.com/groundfic/link-card-preview) by Groundfic, MIT License.
 
 ## License
 

@@ -3,6 +3,8 @@ import { t } from "./i18n";
 import type QuickLinkCardsPlugin from "./main";
 import { displayUrl, LinkLine } from "./parse";
 
+const HOTLINK_PROTECTED = /cdninstagram\.com|fbcdn\.net|twimg\.com|pinimg\.com\/originals/i;
+
 /** Fills `el` with a link card. Re-renders itself once missing metadata has been fetched. */
 export function renderCard(plugin: QuickLinkCardsPlugin, el: HTMLElement, link: LinkLine, onEdit: () => void): void {
 	const { url, text } = link;
@@ -25,12 +27,26 @@ export function renderCard(plugin: QuickLinkCardsPlugin, el: HTMLElement, link: 
 	el.onmousedown = (e) => e.preventDefault();
 
 	if (s.mode !== "minimal" && s.showImage && meta?.image) {
+		const imageUrl = meta.image;
 		const img = el.createEl("img", { cls: "qlc-thumb" });
 		img.loading = "lazy";
 		img.referrerPolicy = "no-referrer";
 		img.alt = "";
-		img.onerror = () => img.remove();
-		img.src = meta.image;
+		let proxied = false;
+		const viaPlugin = () => {
+			proxied = true;
+			void plugin.proxiedImage(imageUrl, url).then((blobUrl) => {
+				if (blobUrl) img.src = blobUrl;
+				else img.remove();
+			});
+		};
+		img.onerror = () => {
+			if (proxied) img.remove();
+			else viaPlugin();
+		};
+		// These CDNs never allow hotlinking – go straight through the plugin.
+		if (HOTLINK_PROTECTED.test(imageUrl)) viaPlugin();
+		else img.src = imageUrl;
 	}
 
 	const iconEl = el.createDiv({ cls: "qlc-icon" });

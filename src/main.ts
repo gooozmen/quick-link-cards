@@ -12,7 +12,7 @@ import {
 import type { EditorView } from "@codemirror/view";
 import { renderCard } from "./card";
 import { cardsExtension, refreshEffect } from "./editor";
-import { fetchIcon, fetchMeta, Limiter, LinkMeta } from "./fetch";
+import { fetchIcon, fetchImageBlobUrl, fetchMeta, Limiter, LinkMeta } from "./fetch";
 import { t } from "./i18n";
 import { LinkLine, originOf, parseLinkLine } from "./parse";
 
@@ -56,7 +56,7 @@ const DEFAULT_SETTINGS: Settings = {
 
 const DAY = 24 * 60 * 60 * 1000;
 const ICON_TTL = 30 * DAY;
-const RETRY_AFTER_ERROR = DAY;
+const RETRY_AFTER_ERROR = 15 * 60 * 1000;
 const MAX_META_ENTRIES = 3000;
 
 export default class QuickLinkCardsPlugin extends Plugin {
@@ -70,6 +70,8 @@ export default class QuickLinkCardsPlugin extends Plugin {
 
 	private limiter = new Limiter(4);
 	private inflight = new Map<string, Promise<boolean>>();
+	/** Images downloaded by the plugin itself, as in-memory blob: URLs. */
+	private imageBlobs = new Map<string, Promise<string | null>>();
 	private iconInflight = new Map<string, Promise<void>>();
 
 	async onload() {
@@ -91,6 +93,7 @@ export default class QuickLinkCardsPlugin extends Plugin {
 
 	onunload() {
 		this.cache = { meta: {}, icons: {} };
+		this.releaseImageBlobs();
 	}
 
 	// ----- cache -----
@@ -105,6 +108,21 @@ export default class QuickLinkCardsPlugin extends Plugin {
 		return origin ? `${this.settings.iconSource}|${origin}` : null;
 	}
 
+	/** Fallback for preview images a CDN refuses to show directly (hotlink protection). */
+	proxiedImage(imageUrl: string, pageUrl: string): Promise<string | null> {
+		let p = this.imageBlobs.get(imageUrl);
+		if (!p) {
+			p = this.limiter.run(() => fetchImageBlobUrl(imageUrl, pageUrl));
+			this.imageBlobs.set(imageUrl, p);
+		}
+		return p;
+	}
+
+	private releaseImageBlobs() {
+		for (const p of this.imageBlobs.values()) void p.then((u) => u && URL.revokeObjectURL(u));
+		this.imageBlobs.clear();
+	}
+
 	getIconSrc(url: string): string | undefined {
 		const key = this.iconKey(url);
 		return (key && this.cache.icons[key]?.data) || undefined;
@@ -113,7 +131,7 @@ export default class QuickLinkCardsPlugin extends Plugin {
 	private metaStale(url: string): boolean {
 		const m = this.cache.meta[url];
 		if (!m) return true;
-		const ttl = m.error ? RETRY_AFTER_ERROR : this.settings.ttlDays * DAY;
+		const ttl = m.error || m.poor ? RETRY_AFTER_ERROR : this.settings.ttlDays * DAY;
 		return Date.now() - m.fetchedAt > ttl;
 	}
 
@@ -195,6 +213,7 @@ export default class QuickLinkCardsPlugin extends Plugin {
 
 	clearCache() {
 		this.cache = { meta: {}, icons: {} };
+		this.releaseImageBlobs();
 		this.refreshAll();
 	}
 
@@ -304,13 +323,41 @@ export default class QuickLinkCardsPlugin extends Plugin {
 /** The link of a rendered line that contains nothing but one external http(s) link. */
 function loneLink(nodes: ChildNode[]): LinkLine | null {
 	const meaningful = nodes.filter((n) => !(n.nodeType === Node.TEXT_NODE && !n.textContent?.trim()));
-	if (meaningful.length !== 1 || meaningful[0].nodeName !== "A") return null;
+	if (!meaningful.length || meaningful[0].nodeName !== "A") return null;
 	const a = meaningful[0] as HTMLAnchorElement;
 	if (!a.classList.contains("external-link")) return null;
-	const href = a.getAttribute("href");
+	let href = a.getAttribute("href");
 	if (!href || !/^https?:\/\//i.test(href)) return null;
+
+	// Autolinks leave trailing punctuation outside the link: "https://site/x/_" renders as <a>…/x/</a>"_".
+	// Accept such a line when the leftover text is glued to the link and is just a short tail.
+	if (meaningful.length > 2) return null;
+	if (meaningful.length === 2) {
+		const tail = meaningful[1];
+		if (tail.nodeType !== Node.TEXT_NODE || tail !== a.nextSibling) return null;
+		const raw = tail.textContent ?? "";
+		const tailText = raw.trimEnd();
+		if (!tailText || /\s/.test(tailText) || tailText.length > 3 || !/^[_.,:!?*~)]+$/.test(tailText)) return null;
+		if (a.textContent?.trim() !== href) return null; // only for bare URLs, not [text](url)
+		href += tailText;
+		return { url: href };
+	}
+
 	const label = a.textContent?.trim();
-	return { url: href, text: label && label !== href ? label : undefined };
+	let decoded = label;
+	try {
+		decoded = label ? decodeURI(label) : label;
+	} catch {
+		decoded = label;
+	}
+	let hrefDecoded = href;
+	try {
+		hrefDecoded = decodeURI(href);
+	} catch {
+		hrefDecoded = href;
+	}
+	const isBare = !label || label === href || decoded === hrefDecoded || label === hrefDecoded;
+	return { url: href, text: isBare ? undefined : label };
 }
 
 function moveCursorToLineEnd(editor: Editor, line: number) {
