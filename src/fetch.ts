@@ -1,32 +1,37 @@
-import { arrayBufferToBase64, requestUrl, RequestUrlResponse } from "obsidian";
-
 /*
- * Metadata fetching. Several techniques here (User-Agent fallbacks, charset detection,
- * image fallbacks, Instagram/Threads oEmbed) are adapted from "Link Card Preview"
- * by Groundfic (MIT): https://github.com/groundfic/link-card-preview
+ * Link metadata (title, description, preview image, favicon).
+ * The engine – User-Agent fallbacks, charset detection, manual redirects, image fallbacks,
+ * Threads/Instagram oEmbed – is ported from Link Card Preview by Groundfic (MIT).
  */
+import { Platform, requestUrl, RequestUrlResponse } from "obsidian";
+import { canonicalFromHtml, isShareUrl, primeShareUrl } from "./clean";
+import { hostOf, isInstagramUrl, isMetaUrl, isYouTubeUrl, withoutQuery, youTubeId } from "./util";
 
 export interface LinkMeta {
 	title?: string;
 	description?: string;
 	image?: string;
 	icon?: string;
+	hostname: string;
 	fetchedAt: number;
+	/** The site could not be reached at all. */
 	error?: boolean;
-	/** Nothing useful was found (no image, no description, no title). Retried sooner. */
+	/** Nothing useful was found – retried sooner. */
 	poor?: boolean;
 }
 
-const TIMEOUT_MS = 10000;
-const MAX_ICON_BYTES = 150_000;
-const MAX_IMAGE_BYTES = 8_000_000;
-const MAX_REDIRECTS = 5;
-const MAX_HTML_CHARS = 1_500_000;
+type PageMeta = Omit<LinkMeta, "fetchedAt" | "hostname">;
 
-const DESKTOP_UA =
+const TIMEOUT_MS = 10_000;
+const MAX_REDIRECTS = 5;
+const MAX_HTML_BYTES = 1_500_000;
+const MAX_IMAGE_BYTES = 8_000_000;
+
+export const DESKTOP_UA =
 	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36";
-/** Many sites (and anti-bot services) serve full Open Graph tags only to link-preview bots. */
+/** Many sites serve full Open Graph tags only to link-preview bots. */
 const FACEBOOK_UA = "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)";
+/** Anti-bot services (DataDome, PerimeterX…) often block the two above but let Slack's unfurler through. */
 const SLACK_UA = "Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)";
 const PAGE_ACCEPT = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
 
@@ -51,34 +56,63 @@ function withTimeout<T>(p: Promise<T>, ms = TIMEOUT_MS): Promise<T> {
 	});
 }
 
-/** Runs at most `max` tasks at once. */
-export class Limiter {
-	private active = 0;
-	private queue: (() => void)[] = [];
-
-	constructor(private readonly max: number) {}
-
-	async run<T>(task: () => Promise<T>): Promise<T> {
-		if (this.active >= this.max) await new Promise<void>((r) => this.queue.push(r));
-		this.active++;
-		try {
-			return await task();
-		} finally {
-			this.active--;
-			this.queue.shift()?.();
-		}
-	}
-}
-
-function header(res: RequestUrlResponse, name: string): string {
+export function header(res: RequestUrlResponse, name: string): string {
 	const h = res.headers ?? {};
 	const key = Object.keys(h).find((k) => k.toLowerCase() === name.toLowerCase());
 	return key ? h[key] : "";
 }
 
-/** GET with manual redirect following – on mobile `requestUrl` may return the bare 3xx. */
-async function get(url: string, headers: Record<string, string>, hops = 0): Promise<RequestUrlResponse> {
-	const res = await withTimeout(requestUrl({ url, method: "GET", headers, throw: false }));
+/**
+ * Desktop fallback through Node's http(s) client. Some sites drop connections from Obsidian's
+ * Chromium network stack (net::ERR_CONNECTION_CLOSED) but answer a plain TLS client fine.
+ */
+function nodeGet(url: string, headers: Record<string, string>): Promise<RequestUrlResponse> {
+	return new Promise((resolve, reject) => {
+		const u = new URL(url);
+		// eslint-disable-next-line @typescript-eslint/no-var-requires
+		const mod = require(u.protocol === "http:" ? "http" : "https") as typeof import("https");
+		const req = mod.get(url, { headers, timeout: TIMEOUT_MS }, (res) => {
+			const chunks: Buffer[] = [];
+			let size = 0;
+			res.on("data", (c: Buffer) => {
+				size += c.length;
+				if (size <= MAX_HTML_BYTES * 2) chunks.push(c);
+			});
+			res.on("end", () => {
+				const buf = Buffer.concat(chunks);
+				const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer;
+				const hdrs: Record<string, string> = {};
+				for (const [k, v] of Object.entries(res.headers)) if (v !== undefined) hdrs[k] = Array.isArray(v) ? v.join(", ") : String(v);
+				const text = buf.toString("utf8");
+				resolve({
+					status: res.statusCode ?? 0,
+					headers: hdrs,
+					arrayBuffer: ab,
+					text,
+					get json() {
+						return JSON.parse(text);
+					},
+				} as RequestUrlResponse);
+			});
+			res.on("error", reject);
+		});
+		req.on("timeout", () => req.destroy(new Error("timeout")));
+		req.on("error", reject);
+	});
+}
+
+async function rawGet(url: string, headers: Record<string, string>): Promise<RequestUrlResponse> {
+	try {
+		return await withTimeout(requestUrl({ url, method: "GET", headers, throw: false }));
+	} catch (e) {
+		if (Platform.isDesktopApp) return withTimeout(nodeGet(url, headers));
+		throw e;
+	}
+}
+
+/** GET with manual redirect following – on mobile `requestUrl` may hand back the bare 3xx. */
+export async function get(url: string, headers: Record<string, string>, hops = 0): Promise<RequestUrlResponse> {
+	const res = await rawGet(url, headers);
 	if (res.status >= 300 && res.status < 400 && hops < MAX_REDIRECTS) {
 		const location = header(res, "location");
 		if (location) return get(new URL(location, url).href, headers, hops + 1);
@@ -86,7 +120,7 @@ async function get(url: string, headers: Record<string, string>, hops = 0): Prom
 	return res;
 }
 
-/** Decodes the body using the charset from the headers or the page's <meta>, e.g. windows-1251. */
+/** Decodes the body in its own charset (header, then <meta>), e.g. windows-1251 or Shift_JIS. */
 function decodeBody(res: RequestUrlResponse): string {
 	let buf: ArrayBuffer | undefined;
 	try {
@@ -106,7 +140,9 @@ function decodeBody(res: RequestUrlResponse): string {
 		}
 	}
 	charset = (charset || "utf-8").toLowerCase().replace(/^x-/, "").replace(/["']/g, "");
-	const slice = buf.byteLength > MAX_HTML_CHARS ? buf.slice(0, MAX_HTML_CHARS) : buf;
+	if (charset === "sjis" || charset === "shift-jis") charset = "shift_jis";
+	if (charset === "gb2312") charset = "gbk";
+	const slice = buf.byteLength > MAX_HTML_BYTES ? buf.slice(0, MAX_HTML_BYTES) : buf;
 	try {
 		return new TextDecoder(charset).decode(slice);
 	} catch {
@@ -135,15 +171,24 @@ function resolveUrl(href: string | null | undefined, base: string): string | und
 	}
 }
 
-function hostOf(url: string): string {
-	try {
-		return new URL(url).hostname.replace(/^www\./, "");
-	} catch {
-		return url;
-	}
+// ----- image candidates -----
+
+const PLACEHOLDER_IMG =
+	/blank|spacer|placeholder|loading|lazy|pixel|1x1|transparent|logo|avatar|icon|sprite|\.svg(\?|$)|\.gif(\?|$)/i;
+/** Analytics counters that hide in <noscript><img>. */
+const TRACKER_IMG =
+	/mc\.yandex\.|top-fwz1\.mail\.ru|top\.mail\.ru|counter\.yadro|google-analytics|googletagmanager|doubleclick|facebook\.com\/tr|\/pixel|\/beacon|\/watch\/\d+$/i;
+/** Site-wide default share images that say nothing about the linked page. */
+const GENERIC_SHARE_IMG = /facebook_share_image|default[-_]?(share|og)|og[-_]default|share[-_]default|social[-_]default/i;
+/** Titles that are just the name of a site or search page, not of the linked item. */
+const GENERIC_TITLE = /^(Яндекс\s*[—-]\s*поиск по видео|Yandex\s*[—-]?\s*video.*|Pinterest|Instagram|Threads|YouTube|-\s*YouTube)$/i;
+
+function usefulImage(url: string | undefined | null): string | undefined {
+	if (!url || TRACKER_IMG.test(url) || GENERIC_SHARE_IMG.test(url)) return undefined;
+	return url;
 }
 
-/** First image URL from JSON-LD blocks (`image`, `thumbnailUrl`, nested in `@graph`). */
+/** First image URL in JSON-LD (`image`, `thumbnailUrl`, nested in `@graph`). */
 function jsonLdImage(doc: Document): string | undefined {
 	const pick = (v: unknown): string | undefined => {
 		if (!v) return undefined;
@@ -178,27 +223,16 @@ function jsonLdImage(doc: Document): string | undefined {
 			const r = walk(JSON.parse(s.textContent ?? ""), 0);
 			if (r) return r;
 		} catch {
-			// malformed JSON-LD is common – skip
+			// malformed JSON-LD is common
 		}
 	}
 	return undefined;
 }
 
-const PLACEHOLDER_IMG = /blank|spacer|placeholder|loading|lazy|pixel|1x1|transparent|logo|avatar|icon|sprite|\.svg(\?|$)|\.gif(\?|$)/i;
-/** Analytics counters that hide in <noscript><img>. */
-const TRACKER_IMG = /mc\.yandex\.|top-fwz1\.mail\.ru|top\.mail\.ru|counter\.yadro|google-analytics|googletagmanager|doubleclick|facebook\.com\/tr|\/pixel|\/beacon|\/watch\/\d+$/i;
-/** Site-wide default share images that say nothing about the linked page. */
-const GENERIC_SHARE_IMG = /facebook_share_image|default[-_]?(share|og)|og[-_]default|share[-_]default|social[-_]default/i;
-
-function usefulImage(url: string | undefined | null): string | undefined {
-	if (!url || TRACKER_IMG.test(url) || GENERIC_SHARE_IMG.test(url)) return undefined;
-	return url;
-}
-
-/** First real content image of the page, including lazy-loaded ones (`data-src`, `srcset`, …). */
+/** First real content image, including lazy-loaded ones (`data-src`, `srcset`, …). */
 function contentImage(doc: Document): string | undefined {
 	for (const img of Array.from(doc.querySelectorAll("img")).slice(0, 40)) {
-		if (img.closest("noscript")) continue;
+		if (img.closest("noscript, header, nav, footer")) continue;
 		const w = parseInt(img.getAttribute("width") ?? "", 10);
 		const h = parseInt(img.getAttribute("height") ?? "", 10);
 		if ((w && w < 100) || (h && h < 80)) continue;
@@ -216,31 +250,31 @@ function contentImage(doc: Document): string | undefined {
 	return undefined;
 }
 
-/** Video thumbnails that some sites (e.g. Yandex Video) only put into inline scripts. */
-function knownThumbnailInSource(html: string): string | undefined {
-	const m = /(?:https?:)?\/\/avatars\.mds\.yandex\.net\/get-vthumb\/[^"'\\s<>&]+/.exec(html);
+/** Video thumbnails some sites (Yandex Video) only put into inline scripts. */
+function thumbnailInSource(html: string): string | undefined {
+	const m = /(?:https?:)?\/\/avatars\.mds\.yandex\.net\/get-vthumb\/[^"'\\\s<>&]+/.exec(html);
 	if (!m) return undefined;
 	return m[0].startsWith("//") ? "https:" + m[0] : m[0];
 }
 
-/** Titles that are just the name of a search page, not of the linked item. */
-const GENERIC_TITLE = /^(Яндекс\s*[—-]\s*поиск по видео|Yandex\s*[—-]?\s*video.*|Pinterest|Instagram|YouTube)$/i;
+function parseHtml(html: string, pageUrl: string): PageMeta {
+	// Remember the canonical URL of share links – "Restore original URL" then needs no request.
+	if (isShareUrl(pageUrl)) primeShareUrl(pageUrl, canonicalFromHtml(html));
 
-function parseHtml(html: string, pageUrl: string): Omit<LinkMeta, "fetchedAt"> {
 	const doc = new DOMParser().parseFromString(html, "text/html");
-
 	const meta = (...names: string[]): string | undefined => {
 		for (const n of names) {
-			const v = doc.querySelector(`meta[property="${n}"], meta[name="${n}"], meta[itemprop="${n}"]`)?.getAttribute("content");
-			if (v && v.trim()) return v;
+			const v = doc
+				.querySelector(`meta[property="${n}"], meta[name="${n}"], meta[itemprop="${n}"]`)
+				?.getAttribute("content");
+			if (v && v.trim()) return v.trim();
 		}
 		return undefined;
 	};
 
 	const base = resolveUrl(doc.querySelector("base[href]")?.getAttribute("href"), pageUrl) ?? pageUrl;
 	const links = Array.from(doc.querySelectorAll("link[rel][href]"));
-	const findRel = (test: (rel: string) => boolean) =>
-		links.find((l) => test((l.getAttribute("rel") ?? "").toLowerCase()));
+	const findRel = (test: (rel: string) => boolean) => links.find((l) => test((l.getAttribute("rel") ?? "").toLowerCase()));
 	const iconLink =
 		findRel((r) => r.split(/\s+/).includes("icon")) ??
 		findRel((r) => r.includes("shortcut")) ??
@@ -251,94 +285,102 @@ function parseHtml(html: string, pageUrl: string): Omit<LinkMeta, "fetchedAt"> {
 		usefulImage(doc.querySelector('link[rel="image_src"]')?.getAttribute("href")) ??
 		usefulImage(jsonLdImage(doc)) ??
 		usefulImage(doc.querySelector("video[poster]")?.getAttribute("poster")) ??
-		knownThumbnailInSource(html) ??
-		contentImage(doc) ??
-		undefined;
+		thumbnailInSource(html) ??
+		contentImage(doc);
+
+	let title = clean(meta("og:title", "twitter:title") ?? doc.querySelector("title")?.textContent, 200);
+	const genericTitle = !!title && GENERIC_TITLE.test(title);
+	if (genericTitle) title = undefined;
+
+	// A dead or private pin lands on Pinterest's home page: its image and slogan say nothing about the link.
+	if (genericTitle && /(^|\.)(pinterest\.[a-z.]+|pin\.it)$/i.test(new URL(pageUrl).hostname)) {
+		const ogUrl = meta("og:url") ?? "";
+		if (!/\/pin\//.test(ogUrl)) return { icon: iconLink ? resolveUrl(iconLink.getAttribute("href"), base) : undefined };
+	}
 
 	return {
-		title: ((t) => (t && GENERIC_TITLE.test(t) ? undefined : t))(
-			clean(meta("og:title", "twitter:title") ?? doc.querySelector("title")?.textContent, 200)
-		),
+		title,
 		description: clean(meta("og:description", "twitter:description", "description"), 300),
 		image: resolveUrl(image, base),
 		icon: iconLink ? resolveUrl(iconLink.getAttribute("href"), base) : undefined,
 	};
 }
 
-// ----- platform specifics -----
-
-function isYouTube(url: string): boolean {
-	return /^https?:\/\/((www|m|music)\.)?(youtube\.com|youtu\.be)\//i.test(url);
-}
-
-function youTubeId(url: string): string | null {
-	const m = /(?:youtube\.com\/(?:shorts\/|watch\?(?:.*&)?v=|embed\/|live\/)|youtu\.be\/)([\w-]{11})/i.exec(url);
-	return m ? m[1] : null;
-}
-
-function isInstagram(url: string): boolean {
-	const h = hostOf(url);
-	return h === "instagram.com" || h === "instagr.am";
-}
-
-function isThreads(url: string): boolean {
-	const h = hostOf(url);
-	return h === "threads.net" || h === "threads.com";
-}
-
-/** Strips app-share tracking (?igsh=, ?xmt=) – Meta's oEmbed rejects unknown parameters. */
-function withoutQuery(url: string): string {
-	try {
-		const u = new URL(url);
-		u.search = "";
-		u.hash = "";
-		return u.href;
-	} catch {
-		return url;
-	}
-}
+// ----- platforms -----
 
 interface OEmbed {
 	title?: string;
 	author_name?: string;
 	thumbnail_url?: string;
+	html?: string;
 }
 
 async function oEmbed(endpoint: string): Promise<OEmbed | null> {
 	try {
 		const res = await get(endpoint, { Accept: "application/json", "User-Agent": DESKTOP_UA });
 		if (res.status !== 200) return null;
-		return res.json as OEmbed;
+		return JSON.parse(res.text) as OEmbed;
 	} catch {
 		return null;
 	}
 }
 
-async function platformMeta(url: string): Promise<Omit<LinkMeta, "fetchedAt"> | null> {
-	if (isYouTube(url)) {
-		const j = await oEmbed(`https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(url)}`);
-		if (j) return { title: clean(j.title, 200), description: clean(j.author_name, 300), image: j.thumbnail_url };
-	} else if (isInstagram(url) || isThreads(url)) {
-		const clean_ = withoutQuery(url);
-		const endpoint = isInstagram(url)
-			? `https://www.instagram.com/api/v1/oembed/?url=${encodeURIComponent(clean_)}`
-			: `https://www.threads.net/oembed/?url=${encodeURIComponent(clean_)}`;
-		const j = await oEmbed(endpoint);
-		if (j?.thumbnail_url) {
-			return {
-				title: j.author_name ? `@${j.author_name}` : clean(j.title, 200),
-				description: clean(j.title, 300),
-				image: j.thumbnail_url,
-			};
-		}
-	}
-	return null;
+function textFromHtml(html: string): string {
+	const doc = new DOMParser().parseFromString(html, "text/html");
+	return (doc.body?.textContent ?? "").replace(/\s+/g, " ").trim();
 }
 
-// ----- entry point -----
+async function youTubeMeta(url: string): Promise<PageMeta | null> {
+	const j = await oEmbed(`https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(url)}`);
+	if (!j) return null;
+	return { title: clean(j.title, 200), description: clean(j.author_name, 300), image: j.thumbnail_url };
+}
 
-async function fetchPage(url: string, ua: string): Promise<Omit<LinkMeta, "fetchedAt"> | null> {
+/** Threads / Instagram: oEmbed first, then the page as a bot, then JSON-LD and CDN image URLs. */
+async function metaPlatformMeta(url: string): Promise<PageMeta | null> {
+	const ig = isInstagramUrl(url);
+	const out: PageMeta = {};
+	const endpoint = ig
+		? `https://www.instagram.com/api/v1/oembed/?url=${encodeURIComponent(withoutQuery(url))}`
+		: `https://www.threads.net/oembed/?url=${encodeURIComponent(withoutQuery(url))}`;
+	const j = await oEmbed(endpoint);
+	if (j) {
+		if (j.author_name) out.title = "@" + j.author_name;
+		if (j.html) out.description = clean(textFromHtml(j.html), 300);
+		if (!out.description && j.title) out.description = clean(j.title, 300);
+		if (j.thumbnail_url) out.image = j.thumbnail_url;
+	}
+	if (out.image) return out;
+
+	for (const ua of [FACEBOOK_UA, DESKTOP_UA]) {
+		try {
+			const res = await get(url, { "User-Agent": ua, Accept: PAGE_ACCEPT });
+			if (res.status >= 300) continue;
+			const html = decodeBody(res);
+			if (!html) continue;
+			const page = parseHtml(html, url);
+			out.image = out.image || page.image;
+			out.description = out.description || page.description;
+			out.title = out.title || page.title;
+			if (out.image) return out;
+			const cdn = /https:\/\/[^"'\s\\]+(?:cdninstagram|fbcdn)[^"'\s\\]+\.jpg[^"'\s\\]*/.exec(html);
+			if (cdn) {
+				out.image = cdn[0].replace(/\\u0026/g, "&").replace(/&amp;/g, "&");
+				return out;
+			}
+		} catch {
+			// try next UA
+		}
+	}
+	return out.title || out.description ? out : null;
+}
+
+/** The page is gone – asking again as another client won't help. */
+class PageGone extends Error {}
+
+async function fetchPage(url: string, ua: string): Promise<PageMeta | null> {
 	const res = await get(url, { "User-Agent": ua, Accept: PAGE_ACCEPT, "Accept-Language": acceptLanguage() });
+	if (res.status === 404 || res.status === 410) throw new PageGone();
 	if (res.status >= 300) return null;
 	const type = header(res, "content-type").toLowerCase();
 	if (type && !type.includes("html") && !type.includes("xml")) {
@@ -349,32 +391,36 @@ async function fetchPage(url: string, ua: string): Promise<Omit<LinkMeta, "fetch
 	return html ? parseHtml(html, url) : null;
 }
 
+/** Fetches metadata for one URL. Never throws. */
 export async function fetchMeta(url: string): Promise<LinkMeta> {
 	const fetchedAt = Date.now();
-	const host = hostOf(url);
-	let best: Omit<LinkMeta, "fetchedAt"> | null = null;
-	let anyResponse = false;
+	const hostname = hostOf(url);
+	let best: PageMeta | null = null;
+	let reached = false;
 
 	try {
-		best = await platformMeta(url);
+		if (isYouTubeUrl(url)) best = await youTubeMeta(url);
+		else if (isMetaUrl(url)) best = await metaPlatformMeta(url);
 	} catch {
 		best = null;
 	}
+	if (best) reached = true;
 
 	if (!best?.image) {
 		// Normal browser first; if the page gives no title or no image, ask again as a link-preview bot.
 		for (const ua of [DESKTOP_UA, FACEBOOK_UA, SLACK_UA]) {
-			let page: Omit<LinkMeta, "fetchedAt"> | null = null;
+			let page: PageMeta | null = null;
 			try {
 				page = await fetchPage(url, ua);
-			} catch {
+			} catch (e) {
+				if (e instanceof PageGone) break;
 				page = null;
 			}
 			if (!page) continue;
-			anyResponse = true;
+			reached = true;
 			best = best
 				? {
-						title: best.title && best.title !== host ? best.title : page.title ?? best.title,
+						title: best.title || page.title,
 						description: best.description || page.description,
 						image: best.image || page.image,
 						icon: best.icon || page.icon,
@@ -382,21 +428,18 @@ export async function fetchMeta(url: string): Promise<LinkMeta> {
 				: page;
 			if (best.image && best.title) break;
 		}
-	} else {
-		anyResponse = true;
 	}
 
-	// YouTube (especially Shorts) – the thumbnail URL is predictable from the video id.
+	// YouTube (especially Shorts): the thumbnail URL is predictable from the video id.
 	const id = youTubeId(url);
 	if (id && !best?.image) {
 		best = { ...(best ?? {}), image: `https://i.ytimg.com/vi/${id}/hqdefault.jpg` };
-		anyResponse = true;
+		reached = true;
 	}
-	if (best && id && (!best.title || /^\s*-?\s*YouTube\s*$/i.test(best.title))) best.title = undefined;
 
-	if (!anyResponse || !best) return { fetchedAt, error: true };
-	const poor = !best.image && !best.description && (!best.title || best.title === host);
-	return { ...best, fetchedAt, poor };
+	if (!reached || !best) return { hostname, fetchedAt, error: true };
+	const poor = !best.image && !best.description && (!best.title || best.title === hostname);
+	return { ...best, hostname, fetchedAt, poor };
 }
 
 // ----- images -----
@@ -405,68 +448,49 @@ function imageMime(url: string, contentType: string): string | null {
 	const t = contentType.toLowerCase().split(";")[0].trim();
 	if (t.startsWith("image/")) return t;
 	if (t.includes("html") || t.includes("json") || t.startsWith("text/")) return null;
-	switch (url.split("?")[0].split(".").pop()?.toLowerCase()) {
-		case "png":
-			return "image/png";
-		case "svg":
-			return "image/svg+xml";
-		case "jpg":
-		case "jpeg":
-			return "image/jpeg";
-		case "gif":
-			return "image/gif";
-		case "webp":
-			return "image/webp";
-		case "avif":
-			return "image/avif";
-		default:
-			return "image/x-icon";
-	}
-}
-
-async function fetchImageBytes(url: string, referer?: string): Promise<{ buf: ArrayBuffer; mime: string } | null> {
-	const headers: Record<string, string> = {
-		"User-Agent": DESKTOP_UA,
-		Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+	const ext = url.split("?")[0].split(".").pop()?.toLowerCase();
+	const map: Record<string, string> = {
+		png: "image/png",
+		svg: "image/svg+xml",
+		jpg: "image/jpeg",
+		jpeg: "image/jpeg",
+		gif: "image/gif",
+		webp: "image/webp",
+		avif: "image/avif",
+		ico: "image/x-icon",
 	};
-	if (referer) headers.Referer = referer;
-	const res = await get(url, headers);
-	if (res.status !== 200) return null;
-	const buf = res.arrayBuffer;
-	if (!buf || buf.byteLength < 16) return null;
-	const mime = imageMime(url, header(res, "content-type"));
-	// An HTML error page starts with "<"; only SVG may legitimately do that.
-	if (!mime || (new Uint8Array(buf, 0, 1)[0] === 60 && mime !== "image/svg+xml")) return null;
-	return { buf, mime };
-}
-
-/** Downloads a small image (favicon) and returns it as a data: URL. */
-export async function fetchIcon(url: string): Promise<string | null> {
-	try {
-		const r = await fetchImageBytes(url);
-		if (!r || r.buf.byteLength > MAX_ICON_BYTES) return null;
-		return `data:${r.mime};base64,${arrayBufferToBase64(r.buf)}`;
-	} catch {
-		return null;
-	}
+	return (ext && map[ext]) || "image/jpeg";
 }
 
 /**
- * Downloads a preview image through Obsidian (with the page as Referer) for CDNs that refuse
- * hotlinked <img> requests. Returns an in-memory blob: URL – nothing is written to disk.
+ * Downloads an image through Obsidian with the page as Referer – for CDNs that refuse hotlinked
+ * <img> requests. Returns an in-memory blob: URL; nothing is written to disk.
  */
 export async function fetchImageBlobUrl(imageUrl: string, pageUrl: string): Promise<string | null> {
 	try {
-		let referer: string | undefined;
+		const headers: Record<string, string> = {
+			"User-Agent": DESKTOP_UA,
+			Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+		};
 		try {
-			referer = new URL(pageUrl).origin + "/";
+			headers.Referer = new URL(pageUrl).origin + "/";
 		} catch {
-			referer = undefined;
+			// no referer
 		}
-		const r = await fetchImageBytes(imageUrl, referer);
-		if (!r || r.buf.byteLength > MAX_IMAGE_BYTES) return null;
-		return URL.createObjectURL(new Blob([r.buf], { type: r.mime }));
+		const res = await get(imageUrl, headers);
+		if (res.status !== 200) return null;
+		const buf = res.arrayBuffer;
+		if (!buf || buf.byteLength < 16 || buf.byteLength > MAX_IMAGE_BYTES) return null;
+		const mime = imageMime(imageUrl, header(res, "content-type"));
+		// An HTML error page starts with "<"; only SVG may legitimately do that.
+		if (!mime || (new Uint8Array(buf, 0, 1)[0] === 60 && mime !== "image/svg+xml")) return null;
+		return URL.createObjectURL(new Blob([buf], { type: mime }));
 	} catch {
 		return null;
 	}
+}
+
+/** Image CDNs that never allow hotlinking – load through the plugin right away. */
+export function needsImageProxy(imageUrl: string): boolean {
+	return /cdninstagram|fbcdn|twimg|pbs\.twimg|pinimg\.com\/originals/i.test(imageUrl);
 }

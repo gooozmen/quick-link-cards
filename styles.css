@@ -28,7 +28,7 @@
 	line-height: 1.35;
 	white-space: normal;
 	text-indent: 0;
-	transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
+	transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
 .qlc-card:hover {
@@ -36,19 +36,15 @@
 	box-shadow: 0 4px 16px rgba(0, 0, 0, 0.14);
 }
 
-/* Live Preview: карточка во всю ширину строки */
-.cm-line .qlc-card {
+/* Live Preview block widget */
+.qlc-lp {
+	padding: 1px 0;
+}
+.qlc-lp > .qlc-card {
 	width: 100%;
 }
 
-/* Строка со ссылкой, начинающейся с пробела, не должна сжимать карточку */
-.cm-line:has(> .qlc-card) {
-	text-indent: 0 !important;
-	padding-inline-start: 0 !important;
-	padding-left: 0 !important;
-}
-
-/* ----- Картинка сверху, без обрезки ----- */
+/* ----- Image on top, uncropped ----- */
 .qlc-thumb {
 	grid-column: 1 / -1;
 	order: -1;
@@ -62,9 +58,10 @@
 	background: var(--background-primary-alt, rgba(0, 0, 0, 0.25));
 	border-bottom: 1px solid var(--background-modifier-border);
 	border-radius: 0;
+	animation: qlc-fade-in 0.25s ease;
 }
 
-/* ----- Иконка сайта ----- */
+/* ----- Favicon ----- */
 .qlc-icon {
 	width: 32px;
 	height: 32px;
@@ -88,7 +85,7 @@
 	height: 18px;
 }
 
-/* ----- Текст ----- */
+/* ----- Text ----- */
 .qlc-body {
 	min-width: 0;
 	display: flex;
@@ -126,11 +123,7 @@
 	white-space: nowrap;
 }
 
-.qlc-loading .qlc-title {
-	opacity: 0.6;
-}
-
-/* ----- Кнопки ----- */
+/* ----- Buttons ----- */
 .qlc-actions {
 	display: flex;
 	gap: 2px;
@@ -163,7 +156,71 @@
 	height: 16px;
 }
 
-/* ----- Телефон ----- */
+/* ----- Skeleton while loading ----- */
+.qlc-skeleton-line {
+	height: 12px;
+	width: 70%;
+	border-radius: 4px;
+	background: linear-gradient(
+		90deg,
+		var(--background-modifier-hover) 25%,
+		var(--background-modifier-border) 50%,
+		var(--background-modifier-hover) 75%
+	);
+	background-size: 200% 100%;
+	animation: qlc-shimmer 1.4s infinite;
+	margin: 3px 0;
+}
+.qlc-skeleton .qlc-actions {
+	opacity: 0.35;
+}
+
+@keyframes qlc-shimmer {
+	0% {
+		background-position: 200% 0;
+	}
+	100% {
+		background-position: -200% 0;
+	}
+}
+@keyframes qlc-fade-in {
+	from {
+		opacity: 0;
+	}
+	to {
+		opacity: 1;
+	}
+}
+
+/* ----- Canvas: fill the node, image above text ----- */
+.canvas-node.qlc-has-card .canvas-node-label {
+	display: none;
+}
+.qlc-card.qlc-card--canvas {
+	position: absolute;
+	inset: 0;
+	width: 100%;
+	height: 100%;
+	margin: 0;
+	border: none;
+	border-radius: inherit;
+	box-shadow: none;
+	align-content: end;
+	transition: none;
+}
+.qlc-card--canvas:has(.qlc-thumb) {
+	grid-template-rows: minmax(0, 1fr) auto;
+	align-content: stretch;
+}
+.qlc-card--canvas .qlc-thumb {
+	align-self: stretch;
+	height: 100% !important;
+	max-height: none;
+	min-height: 0;
+	object-fit: cover;
+}
+
+/* ----- Mobile ----- */
 .is-mobile .qlc-actions {
 	opacity: 1;
 }

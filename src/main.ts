@@ -1,8 +1,10 @@
 import {
 	App,
 	Editor,
+	EditorTransaction,
 	MarkdownPostProcessorContext,
 	MarkdownView,
+	Menu,
 	Notice,
 	Plugin,
 	PluginSettingTab,
@@ -10,11 +12,22 @@ import {
 	TFile,
 } from "obsidian";
 import type { EditorView } from "@codemirror/view";
-import { renderCard } from "./card";
-import { cardsExtension, refreshEffect } from "./editor";
-import { fetchIcon, fetchImageBlobUrl, fetchMeta, Limiter, LinkMeta } from "./fetch";
-import { t } from "./i18n";
-import { LinkLine, originOf, parseLinkLine } from "./parse";
+import { CanvasCards } from "./canvas";
+import { CardOptions, faviconCandidates, renderCard } from "./card";
+import {
+	cleanText,
+	cleanUrl,
+	CleanOptions,
+	findShareUrls,
+	makeCleanOptions,
+	resolveShareUrl,
+	splitUrlTrailing,
+	URL_IN_TEXT,
+} from "./clean";
+import { cardsExtension, refreshAnnotation } from "./editor";
+import { fetchImageBlobUrl, fetchMeta, LinkMeta } from "./fetch";
+import { t, tn } from "./i18n";
+import { cacheKeyOf, isMetaUrl, LinkLine, parseLinkLine, safeDecodeURI } from "./util";
 
 type Mode = "minimal" | "full" | "site";
 type IconSource = "direct" | "google" | "duckduckgo" | "none";
@@ -23,96 +36,200 @@ interface Settings {
 	mode: Mode;
 	showImage: boolean;
 	iconSource: IconSource;
-	ttlDays: number;
 	livePreview: boolean;
 	readingView: boolean;
 	collapseOnCursor: boolean;
-}
-
-interface IconEntry {
-	data: string | null;
-	fetchedAt: number;
-}
-
-/** Only settings are written to disk. Link data lives in memory and is gone when Obsidian closes. */
-interface PluginData {
-	settings: Settings;
-}
-
-interface MemoryCache {
-	meta: Record<string, LinkMeta>;
-	icons: Record<string, IconEntry>;
+	canvasCards: boolean;
+	youtubeCanvasEmbed: boolean;
+	cleanLinks: boolean;
+	cleanOnPaste: boolean;
+	expandShareLinks: boolean;
+	cleanExtra: string;
+	cleanKeep: string;
+	threadsPasteInsert: boolean;
 }
 
 const DEFAULT_SETTINGS: Settings = {
-	mode: "minimal",
-	showImage: false,
+	mode: "full",
+	showImage: true,
 	iconSource: "direct",
-	ttlDays: 7,
 	livePreview: true,
 	readingView: true,
 	collapseOnCursor: false,
+	canvasCards: true,
+	youtubeCanvasEmbed: false,
+	cleanLinks: true,
+	cleanOnPaste: true,
+	expandShareLinks: true,
+	cleanExtra: "",
+	cleanKeep: "",
+	threadsPasteInsert: false,
 };
 
-const DAY = 24 * 60 * 60 * 1000;
-const ICON_TTL = 30 * DAY;
-const RETRY_AFTER_ERROR = 15 * 60 * 1000;
-const MAX_META_ENTRIES = 3000;
+const META_TTL = 24 * 60 * 60 * 1000;
+/** Failed or empty results are retried after 15 minutes. */
+const FAIL_TTL = 15 * 60 * 1000;
+const MAX_CACHE_ENTRIES = 1000;
+const MAX_PARALLEL = 6;
+
+class Limiter {
+	private active = 0;
+	private queue: (() => void)[] = [];
+	constructor(private readonly max: number) {}
+	async run<T>(task: () => Promise<T>): Promise<T> {
+		if (this.active >= this.max) await new Promise<void>((r) => this.queue.push(r));
+		this.active++;
+		try {
+			return await task();
+		} finally {
+			this.active--;
+			this.queue.shift()?.();
+		}
+	}
+}
 
 export default class QuickLinkCardsPlugin extends Plugin {
-	data!: PluginData;
 	settings!: Settings;
-	cache: MemoryCache = { meta: {}, icons: {} };
 	/** Bumped to force every card widget to re-render. */
 	version = 0;
 	/** Live Preview line whose source was opened with the pencil button. */
 	editingLine: number | null = null;
+	/** Set by the editor extension. */
+	endDrag: () => void = () => {};
 
-	private limiter = new Limiter(4);
+	/** Link metadata – in memory only, gone when Obsidian closes. */
+	private cache = new Map<string, LinkMeta>();
 	private inflight = new Map<string, Promise<boolean>>();
-	/** Images downloaded by the plugin itself, as in-memory blob: URLs. */
+	/** Images downloaded by the plugin itself (hotlink-protected CDNs), as blob: URLs. */
 	private imageBlobs = new Map<string, Promise<string | null>>();
-	private iconInflight = new Map<string, Promise<void>>();
+	private limiter = new Limiter(MAX_PARALLEL);
+	private imageLimiter = new Limiter(MAX_PARALLEL);
+	/** Metadata is fetched only for cards on (or near) the screen. */
+	private visibility: IntersectionObserver | null = null;
+	private onVisible = new WeakMap<Element, () => void>();
+	private canvas!: CanvasCards;
 
 	async onload() {
-		const saved = ((await this.loadData()) ?? {}) as Partial<PluginData> & { meta?: unknown; icons?: unknown };
-		this.data = { settings: { ...DEFAULT_SETTINGS, ...(saved.settings ?? {}) } };
-		this.settings = this.data.settings;
-		// Older versions stored the link cache in data.json – drop it.
-		if (saved.meta || saved.icons) await this.saveData(this.data);
+		const saved = ((await this.loadData()) ?? {}) as { settings?: Partial<Settings>; cache?: unknown; meta?: unknown };
+		this.settings = { ...DEFAULT_SETTINGS, ...(saved.settings ?? {}) };
+		// Older versions stored a link cache in data.json – keep only the settings.
+		if (saved.cache || saved.meta) await this.saveSettings(false);
+
+		this.addSettingTab(new QuickLinkCardsSettingTab(this.app, this));
+
+		this.registerMarkdownPostProcessor((el, ctx) => this.processReading(el, ctx));
 
 		this.registerEditorExtension(cardsExtension(this));
-		this.registerMarkdownPostProcessor((el, ctx) => this.processReading(el, ctx));
-		this.addSettingTab(new QuickLinkCardsSettingTab(this.app, this));
+		const endDrag = () => this.endDrag();
+		this.registerDomEvent(document, "mouseup", endDrag);
+		this.registerDomEvent(document, "touchend", endDrag);
+		// iOS sends only touchcancel when the system takes over a gesture.
+		this.registerDomEvent(document, "touchcancel", endDrag);
+
+		this.canvas = new CanvasCards(this);
+		this.canvas.start();
+
+		this.setupCleanLinks();
+
 		this.addCommand({
 			id: "refresh-current-note",
-			name: t.cmdRefresh,
+			name: t("Refresh link previews in current note"),
 			callback: () => void this.refreshCurrentNote(),
+		});
+		this.addCommand({
+			id: "clear-cache",
+			name: t("Clear link card cache"),
+			callback: () => {
+				this.clearCache();
+				new Notice(t("Link card cache cleared"));
+			},
 		});
 	}
 
 	onunload() {
-		this.cache = { meta: {}, icons: {} };
+		this.visibility?.disconnect();
+		this.cache.clear();
 		this.releaseImageBlobs();
 	}
 
-	// ----- cache -----
+	// ===== metadata cache (memory only) =====
 
 	getMeta(url: string): LinkMeta | undefined {
-		return this.cache.meta[url];
+		return this.cache.get(cacheKeyOf(url));
 	}
 
-	private iconKey(url: string): string | null {
-		if (this.settings.iconSource === "none") return null;
-		const origin = originOf(url);
-		return origin ? `${this.settings.iconSource}|${origin}` : null;
+	get cacheSize(): number {
+		return this.cache.size;
 	}
 
-	/** Fallback for preview images a CDN refuses to show directly (hotlink protection). */
+	needsFetch(url: string): boolean {
+		if (this.settings.mode === "minimal") return false;
+		const m = this.cache.get(cacheKeyOf(url));
+		if (!m) return true;
+		const ttl = m.error || m.poor ? FAIL_TTL : META_TTL;
+		return Date.now() - m.fetchedAt > ttl;
+	}
+
+	/** Fetches metadata if needed. Resolves to true when the cache changed. */
+	ensure(url: string): Promise<boolean> {
+		const key = cacheKeyOf(url);
+		const running = this.inflight.get(key);
+		if (running) return running;
+		const p = this.limiter
+			.run(async () => {
+				if (!this.needsFetch(url)) return false;
+				const meta = await fetchMeta(isMetaUrl(url) ? key : url);
+				this.cache.set(key, meta);
+				this.pruneCache();
+				return true;
+			})
+			.catch(() => false)
+			.finally(() => this.inflight.delete(key));
+		this.inflight.set(key, p);
+		return p;
+	}
+
+	private pruneCache() {
+		if (this.cache.size <= MAX_CACHE_ENTRIES) return;
+		const oldest = Array.from(this.cache.entries())
+			.sort((a, b) => a[1].fetchedAt - b[1].fetchedAt)
+			.slice(0, this.cache.size - MAX_CACHE_ENTRIES);
+		for (const [k] of oldest) this.cache.delete(k);
+	}
+
+	/** Runs `cb` once `el` is on screen or about to scroll into view. */
+	whenVisible(el: HTMLElement, cb: () => void) {
+		if (typeof IntersectionObserver === "undefined") {
+			cb();
+			return;
+		}
+		if (!this.visibility) {
+			this.visibility = new IntersectionObserver(
+				(entries) => {
+					for (const e of entries) {
+						if (!e.isIntersecting) continue;
+						this.visibility?.unobserve(e.target);
+						const fn = this.onVisible.get(e.target);
+						this.onVisible.delete(e.target);
+						fn?.();
+					}
+				},
+				{ rootMargin: "800px 0px" }
+			);
+		}
+		this.onVisible.set(el, cb);
+		this.visibility.observe(el);
+	}
+
+	iconCandidates(url: string, declared?: string): string[] {
+		return faviconCandidates(this.settings.iconSource, url, declared);
+	}
+
+	/** Fallback for preview images a CDN refuses to show directly. */
 	proxiedImage(imageUrl: string, pageUrl: string): Promise<string | null> {
 		let p = this.imageBlobs.get(imageUrl);
 		if (!p) {
-			p = this.limiter.run(() => fetchImageBlobUrl(imageUrl, pageUrl));
+			p = this.imageLimiter.run(() => fetchImageBlobUrl(imageUrl, pageUrl));
 			this.imageBlobs.set(imageUrl, p);
 		}
 		return p;
@@ -123,114 +240,39 @@ export default class QuickLinkCardsPlugin extends Plugin {
 		this.imageBlobs.clear();
 	}
 
-	getIconSrc(url: string): string | undefined {
-		const key = this.iconKey(url);
-		return (key && this.cache.icons[key]?.data) || undefined;
-	}
-
-	private metaStale(url: string): boolean {
-		const m = this.cache.meta[url];
-		if (!m) return true;
-		const ttl = m.error || m.poor ? RETRY_AFTER_ERROR : this.settings.ttlDays * DAY;
-		return Date.now() - m.fetchedAt > ttl;
-	}
-
-	private iconStale(key: string): boolean {
-		const i = this.cache.icons[key];
-		if (!i) return true;
-		return Date.now() - i.fetchedAt > (i.data ? ICON_TTL : RETRY_AFTER_ERROR);
-	}
-
-	needsFetch(url: string): boolean {
-		if (this.settings.mode !== "minimal" && this.metaStale(url)) return true;
-		const key = this.iconKey(url);
-		return !!key && this.iconStale(key);
-	}
-
-	/** Fetches whatever is missing for `url`. Resolves to true when something changed. */
-	ensure(url: string): Promise<boolean> {
-		const running = this.inflight.get(url);
-		if (running) return running;
-		const p = this.limiter
-			.run(() => this.doEnsure(url))
-			.catch(() => false)
-			.finally(() => this.inflight.delete(url));
-		this.inflight.set(url, p);
-		return p;
-	}
-
-	private async doEnsure(url: string): Promise<boolean> {
-		let changed = false;
-		if (this.settings.mode !== "minimal" && this.metaStale(url)) {
-			this.cache.meta[url] = await fetchMeta(url);
-			changed = true;
-		}
-		const key = this.iconKey(url);
-		if (key && this.iconStale(key)) {
-			let p = this.iconInflight.get(key);
-			if (!p) {
-				p = this.loadIcon(url, key).finally(() => this.iconInflight.delete(key));
-				this.iconInflight.set(key, p);
-			}
-			await p;
-			changed = true;
-		}
-		if (changed) this.pruneCache();
-		return changed;
-	}
-
-	private async loadIcon(url: string, key: string): Promise<void> {
-		const u = new URL(url);
-		let data: string | null = null;
-		switch (this.settings.iconSource) {
-			case "google":
-				data = await fetchIcon(`https://www.google.com/s2/favicons?domain=${encodeURIComponent(u.hostname)}&sz=64`);
-				break;
-			case "duckduckgo":
-				data = await fetchIcon(`https://icons.duckduckgo.com/ip3/${u.hostname}.ico`);
-				break;
-			case "direct": {
-				const declared = this.cache.meta[url]?.icon;
-				if (declared) data = await fetchIcon(declared);
-				if (!data) data = await fetchIcon(`${u.origin}/favicon.ico`);
-				if (!data && !declared) {
-					const meta = await fetchMeta(url);
-					if (!meta.error) this.cache.meta[url] = meta;
-					if (meta.icon) data = await fetchIcon(meta.icon);
-				}
-				break;
-			}
-		}
-		this.cache.icons[key] = { data, fetchedAt: Date.now() };
-	}
-
-	private pruneCache() {
-		const entries = Object.entries(this.cache.meta);
-		if (entries.length <= MAX_META_ENTRIES) return;
-		entries.sort((a, b) => b[1].fetchedAt - a[1].fetchedAt);
-		this.cache.meta = Object.fromEntries(entries.slice(0, MAX_META_ENTRIES));
-	}
-
 	clearCache() {
-		this.cache = { meta: {}, icons: {} };
+		this.cache.clear();
 		this.releaseImageBlobs();
 		this.refreshAll();
 	}
 
-	async saveSettings() {
-		await this.saveData(this.data);
-		this.refreshAll();
+	// ===== re-rendering =====
+
+	refreshEditors() {
+		this.app.workspace.iterateAllLeaves((leaf) => {
+			const view = leaf.view;
+			if (!(view instanceof MarkdownView)) return;
+			const cm = (view.editor as Editor & { cm?: EditorView }).cm;
+			try {
+				cm?.dispatch({ annotations: refreshAnnotation.of(true) });
+			} catch {
+				// editor gone
+			}
+		});
 	}
 
 	refreshAll() {
 		this.version++;
 		this.app.workspace.iterateAllLeaves((leaf) => {
-			const view = leaf.view;
-			if (!(view instanceof MarkdownView)) return;
-			view.previewMode.rerender(true);
-			const cm = (view.editor as Editor & { cm?: EditorView }).cm;
-			cm?.dispatch({ effects: refreshEffect.of(null) });
+			if (leaf.view instanceof MarkdownView) leaf.view.previewMode.rerender(true);
 		});
+		this.refreshEditors();
+		this.canvas?.refresh();
+	}
+
+	async saveSettings(rerender = true) {
+		await this.saveData({ settings: this.settings });
+		if (rerender) this.refreshAll();
 	}
 
 	private async refreshCurrentNote() {
@@ -241,24 +283,22 @@ export default class QuickLinkCardsPlugin extends Plugin {
 		for (const line of text.split("\n")) {
 			const link = parseLinkLine(line);
 			if (!link) continue;
-			delete this.cache.meta[link.url];
-			const key = this.iconKey(link.url);
-			if (key) delete this.cache.icons[key];
+			this.cache.delete(cacheKeyOf(link.url));
 			count++;
 		}
 		this.refreshAll();
-		new Notice(count ? t.refreshing(count) : t.noCards);
+		new Notice(count ? t("Refreshing previews: {{n}}", { n: count }) : t("This note has no link cards"));
 	}
 
-	// ----- Reading view -----
+	// ===== Reading view =====
 
 	private processReading(el: HTMLElement, ctx: MarkdownPostProcessorContext) {
 		if (!this.settings.readingView) return;
 		el.querySelectorAll("p").forEach((p) => {
-			if (p.closest("li, table, .qlc-card")) return;
+			if (p.closest("li, table, blockquote, .callout, .qlc-card")) return;
 
-			// Lines that follow each other without a blank line end up in one <p>, separated by <br>.
-			// Split the paragraph into those lines and turn every line that is a lone link into a card.
+			// Lines without a blank line between them end up in one <p>, separated by <br>.
+			// Split the paragraph into those lines and turn every lone-link line into a card.
 			const lines: ChildNode[][] = [[]];
 			for (const node of Array.from(p.childNodes)) {
 				if (node.nodeName === "BR") lines.push([]);
@@ -275,7 +315,10 @@ export default class QuickLinkCardsPlugin extends Plugin {
 					textPara = null;
 					const card = createDiv();
 					parts.push(card);
-					renderCard(this, card, link, () => void this.editFromReading(card, el, ctx, link.url));
+					renderCard(this, card, link, {
+						sourcePath: ctx.sourcePath,
+						onEdit: () => void this.editFromReading(card, el, ctx, link.url),
+					});
 					return;
 				}
 				if (!nodes.some((n) => n.textContent?.trim() || n.nodeType !== Node.TEXT_NODE)) return;
@@ -293,12 +336,24 @@ export default class QuickLinkCardsPlugin extends Plugin {
 		if (info) {
 			const lines = info.text.split("\n");
 			for (let i = info.lineStart; i <= info.lineEnd; i++) {
-				if (parseLinkLine(lines[i] ?? "")?.url === url) {
+				const l = parseLinkLine(lines[i] ?? "");
+				if (l && (l.url === url || safeDecodeURI(l.url) === safeDecodeURI(url))) {
 					lineNo = i;
 					break;
 				}
 			}
 		}
+
+		const select = (editor: Editor) => {
+			if (lineNo === undefined) return;
+			const line = lineNo;
+			window.setTimeout(() => {
+				const ch = editor.getLine(line)?.length ?? 0;
+				editor.setSelection({ line, ch: 0 }, { line, ch });
+				editor.scrollIntoView({ from: { line, ch: 0 }, to: { line, ch } }, true);
+				editor.focus();
+			}, 30);
+		};
 
 		const leaf = this.app.workspace.getLeavesOfType("markdown").find((l) => l.view.containerEl.contains(card));
 		if (leaf && leaf.view instanceof MarkdownView && leaf.view.file?.path === ctx.sourcePath) {
@@ -308,7 +363,8 @@ export default class QuickLinkCardsPlugin extends Plugin {
 				await leaf.setViewState({ ...state, state: { ...state.state, mode: "source" } });
 			}
 			this.app.workspace.setActiveLeaf(leaf, { focus: true });
-			if (lineNo !== undefined) moveCursorToLineEnd(view.editor, lineNo);
+			if (lineNo !== undefined) this.editingLine = lineNo + 1;
+			select(view.editor);
 			return;
 		}
 
@@ -316,57 +372,268 @@ export default class QuickLinkCardsPlugin extends Plugin {
 		if (!(file instanceof TFile)) return;
 		const newLeaf = this.app.workspace.getLeaf(false);
 		await newLeaf.openFile(file, { state: { mode: "source" }, active: true });
-		if (lineNo !== undefined && newLeaf.view instanceof MarkdownView) moveCursorToLineEnd(newLeaf.view.editor, lineNo);
+		if (newLeaf.view instanceof MarkdownView) {
+			if (lineNo !== undefined) this.editingLine = lineNo + 1;
+			select(newLeaf.view.editor);
+		}
+	}
+
+	// ===== clean links =====
+
+	cleanOptions(): CleanOptions {
+		return makeCleanOptions(this.settings.cleanExtra, this.settings.cleanKeep);
+	}
+
+	private setupCleanLinks() {
+		this.registerEvent(
+			this.app.workspace.on("editor-menu", (menu, editor) => {
+				if (this.settings.cleanLinks) this.buildCleanMenu(menu, editor);
+			})
+		);
+		this.registerEvent(this.app.workspace.on("editor-paste", (evt, editor) => this.onPaste(evt, editor)));
+
+		this.addCommand({
+			id: "clean-links",
+			name: t("Clean tracking links in this note"),
+			editorCallback: (editor) => this.cleanWholeNote(editor),
+		});
+		this.addCommand({
+			id: "restore-share-links",
+			name: t("Restore share links in this note"),
+			editorCallback: (editor) => {
+				const all = findShareUrls(editor.getValue());
+				if (!all.length) {
+					new Notice(t("No share links found"));
+					return;
+				}
+				void this.restoreInEditor(editor, all);
+			},
+		});
+	}
+
+	/** Only adds items when there is something to do. */
+	private buildCleanMenu(menu: Menu, editor: Editor) {
+		const opt = this.cleanOptions();
+		const sel = editor.getSelection();
+		let added = false;
+
+		if (sel) {
+			const r = cleanText(sel, opt);
+			if (r.count) {
+				added = true;
+				menu.addItem((i) =>
+					i
+						.setTitle(t("Clean links in selection ({{n}})", { n: r.count }))
+						.setIcon("eraser")
+						.onClick(() => {
+							editor.replaceSelection(r.text);
+							new Notice(tn(r.count, "Cleaned {{n}} link", "Cleaned {{n}} links"));
+						})
+				);
+			}
+		} else {
+			const hit = this.linkAtCursor(editor, opt);
+			if (hit) {
+				added = true;
+				menu.addItem((i) =>
+					i
+						.setTitle(t("Clean this link"))
+						.setIcon("eraser")
+						.onClick(() => {
+							editor.replaceRange(hit.cleaned, { line: hit.line, ch: hit.from }, { line: hit.line, ch: hit.to });
+							new Notice(tn(1, "Cleaned {{n}} link", "Cleaned {{n}} links"));
+						})
+				);
+			}
+		}
+
+		const whole = cleanText(editor.getValue(), opt);
+		if (whole.count && (!added || whole.count > 1)) {
+			menu.addItem((i) =>
+				i
+					.setTitle(t("Clean all links in this note ({{n}})", { n: whole.count }))
+					.setIcon("eraser")
+					.onClick(() => this.cleanWholeNote(editor))
+			);
+		}
+
+		if (this.settings.expandShareLinks) {
+			const scope = sel || editor.getLine(editor.getCursor().line) || "";
+			const here = findShareUrls(scope);
+			if (here.length) {
+				menu.addItem((i) =>
+					i
+						.setTitle(t("Restore original URL (needs network)"))
+						.setIcon("unfold-horizontal")
+						.onClick(() => void this.restoreInEditor(editor, here))
+				);
+			}
+			const all = findShareUrls(editor.getValue());
+			if (all.length > here.length) {
+				menu.addItem((i) =>
+					i
+						.setTitle(t("Restore all share links in this note ({{n}})", { n: all.length }))
+						.setIcon("unfold-horizontal")
+						.onClick(() => void this.restoreInEditor(editor, all))
+				);
+			}
+		}
+	}
+
+	private linkAtCursor(editor: Editor, opt: CleanOptions) {
+		const cur = editor.getCursor();
+		const line = editor.getLine(cur.line) || "";
+		const re = new RegExp(URL_IN_TEXT.source, "gi");
+		let m: RegExpExecArray | null;
+		while ((m = re.exec(line)) !== null) {
+			const [url, tail] = splitUrlTrailing(m[0]);
+			const from = m.index;
+			const to = from + url.length;
+			if (cur.ch < from || cur.ch > to + tail.length) continue;
+			const cleaned = cleanUrl(url, opt);
+			if (cleaned === url) return null;
+			return { line: cur.line, from, to, cleaned };
+		}
+		return null;
+	}
+
+	private cleanWholeNote(editor: Editor) {
+		const opt = this.cleanOptions();
+		const changes: EditorTransaction["changes"] = [];
+		let count = 0;
+		for (let ln = 0; ln < editor.lineCount(); ln++) {
+			const src = editor.getLine(ln);
+			if (src.indexOf("http") < 0) continue;
+			const r = cleanText(src, opt);
+			if (!r.count) continue;
+			count += r.count;
+			changes.push({ from: { line: ln, ch: 0 }, to: { line: ln, ch: src.length }, text: r.text });
+		}
+		if (!changes.length) {
+			new Notice(t("No tracking parameters found"));
+			return;
+		}
+		editor.transaction({ changes });
+		new Notice(tn(count, "Cleaned {{n}} link", "Cleaned {{n}} links"));
+	}
+
+	private async restoreInEditor(editor: Editor, shares: string[]) {
+		const opt = this.cleanOptions();
+		const pairs: [string, string][] = [];
+		for (const s of shares) {
+			const full = await resolveShareUrl(s, opt);
+			if (full && full !== s) pairs.push([s, full]);
+		}
+		if (!pairs.length) return;
+
+		const changes: EditorTransaction["changes"] = [];
+		let n = 0;
+		for (let ln = 0; ln < editor.lineCount(); ln++) {
+			const src = editor.getLine(ln);
+			if (src.indexOf("/share/") < 0) continue;
+			let next = src;
+			for (const [s, full] of pairs) {
+				if (next.indexOf(s) < 0) continue;
+				n += next.split(s).length - 1;
+				next = next.split(s).join(full);
+			}
+			if (next !== src) changes.push({ from: { line: ln, ch: 0 }, to: { line: ln, ch: src.length }, text: next });
+		}
+		if (!changes.length) return;
+		editor.transaction({ changes });
+		new Notice(tn(n, "Restored {{n}} share link", "Restored {{n}} share links"));
+	}
+
+	/**
+	 * Paste: strip tracking parameters, restore share links, optionally insert Threads post text.
+	 * Left alone: pastes already handled by others, files/images, and rich HTML that isn't a bare URL.
+	 */
+	private onPaste(evt: ClipboardEvent, editor: Editor) {
+		const s = this.settings;
+		if (evt.defaultPrevented) return;
+		const cd = evt.clipboardData;
+		if (!cd || (cd.files && cd.files.length)) return;
+		const text = cd.getData("text/plain");
+		if (!text || text.indexOf("http") < 0) return;
+		const isBareUrl = /^\s*https?:\/\/\S+\s*$/.test(text);
+
+		if (s.threadsPasteInsert && isBareUrl && isMetaUrl(text.trim())) {
+			const url = text.trim();
+			window.setTimeout(() => {
+				void (async () => {
+					await this.ensure(url);
+					const meta = this.getMeta(url);
+					if (!meta?.description) return;
+					const cur = editor.getCursor();
+					editor.replaceRange("\n" + meta.description, { line: cur.line, ch: editor.getLine(cur.line).length });
+				})();
+			}, 100);
+		}
+
+		if (!s.cleanLinks || !s.cleanOnPaste) return;
+		if (Array.from(cd.types || []).includes("text/html") && !isBareUrl) return;
+		const r = cleanText(text, this.cleanOptions());
+		const shares = s.expandShareLinks ? findShareUrls(r.text) : [];
+		if (!r.count && !shares.length) return;
+
+		evt.preventDefault();
+		editor.replaceSelection(r.text);
+		if (r.count) new Notice(tn(r.count, "Cleaned {{n}} link on paste", "Cleaned {{n}} links on paste"));
+		// Share links need the network: paste first, swap in place once resolved.
+		if (shares.length) void this.restoreInEditor(editor, shares);
+	}
+
+	/** Writes a cleaned URL back: through the editor in Live Preview, into the file otherwise. */
+	async applyCleanToSource(url: string, cleaned: string, opts: CardOptions) {
+		if (opts.lpView && opts.lpContainer) {
+			try {
+				const view = opts.lpView;
+				const line = view.state.doc.lineAt(view.posAtDOM(opts.lpContainer));
+				const next = line.text.split(url).join(cleaned);
+				if (next !== line.text) {
+					view.dispatch({ changes: { from: line.from, to: line.to, insert: next } });
+					new Notice(tn(1, "Cleaned {{n}} link", "Cleaned {{n}} links"));
+					return;
+				}
+			} catch {
+				// fall through to rewriting the file
+			}
+		}
+		const path = opts.sourcePath || this.app.workspace.getActiveFile()?.path;
+		const file = path ? this.app.vault.getAbstractFileByPath(path) : null;
+		if (!(file instanceof TFile)) {
+			new Notice(t("Could not locate the source note"));
+			return;
+		}
+		try {
+			await this.app.vault.process(file, (data) => data.split(url).join(cleaned));
+			new Notice(tn(1, "Cleaned {{n}} link", "Cleaned {{n}} links"));
+		} catch (e) {
+			new Notice(t("Clean failed: {{msg}}", { msg: (e as Error).message }));
+		}
 	}
 }
 
 /** The link of a rendered line that contains nothing but one external http(s) link. */
 function loneLink(nodes: ChildNode[]): LinkLine | null {
 	const meaningful = nodes.filter((n) => !(n.nodeType === Node.TEXT_NODE && !n.textContent?.trim()));
-	if (!meaningful.length || meaningful[0].nodeName !== "A") return null;
+	if (!meaningful.length || meaningful.length > 2 || meaningful[0].nodeName !== "A") return null;
 	const a = meaningful[0] as HTMLAnchorElement;
 	if (!a.classList.contains("external-link")) return null;
-	let href = a.getAttribute("href");
+	const href = a.getAttribute("href");
 	if (!href || !/^https?:\/\//i.test(href)) return null;
+	const label = a.textContent?.trim() ?? "";
+	const isBare = !label || label === href || safeDecodeURI(label) === safeDecodeURI(href);
 
 	// Autolinks leave trailing punctuation outside the link: "https://site/x/_" renders as <a>…/x/</a>"_".
-	// Accept such a line when the leftover text is glued to the link and is just a short tail.
-	if (meaningful.length > 2) return null;
 	if (meaningful.length === 2) {
 		const tail = meaningful[1];
-		if (tail.nodeType !== Node.TEXT_NODE || tail !== a.nextSibling) return null;
-		const raw = tail.textContent ?? "";
-		const tailText = raw.trimEnd();
-		if (!tailText || /\s/.test(tailText) || tailText.length > 3 || !/^[_.,:!?*~)]+$/.test(tailText)) return null;
-		if (a.textContent?.trim() !== href) return null; // only for bare URLs, not [text](url)
-		href += tailText;
-		return { url: href };
+		if (!isBare || tail.nodeType !== Node.TEXT_NODE || tail !== a.nextSibling) return null;
+		const tailText = (tail.textContent ?? "").trimEnd();
+		if (!/^[_.,:!?*~)]{1,3}$/.test(tailText)) return null;
+		return { url: href + tailText };
 	}
-
-	const label = a.textContent?.trim();
-	let decoded = label;
-	try {
-		decoded = label ? decodeURI(label) : label;
-	} catch {
-		decoded = label;
-	}
-	let hrefDecoded = href;
-	try {
-		hrefDecoded = decodeURI(href);
-	} catch {
-		hrefDecoded = href;
-	}
-	const isBare = !label || label === href || decoded === hrefDecoded || label === hrefDecoded;
 	return { url: href, text: isBare ? undefined : label };
-}
-
-function moveCursorToLineEnd(editor: Editor, line: number) {
-	window.setTimeout(() => {
-		const ch = editor.getLine(line)?.length ?? 0;
-		editor.setCursor({ line, ch });
-		editor.scrollIntoView({ from: { line, ch: 0 }, to: { line, ch } }, true);
-		editor.focus();
-	}, 30);
 }
 
 class QuickLinkCardsSettingTab extends PluginSettingTab {
@@ -378,83 +645,202 @@ class QuickLinkCardsSettingTab extends PluginSettingTab {
 		const { containerEl } = this;
 		const s = this.plugin.settings;
 		containerEl.empty();
+		const save = (rerender = true) => this.plugin.saveSettings(rerender);
 
 		new Setting(containerEl)
-			.setName(t.modeName)
-			.setDesc(t.modeDesc)
+			.setName(t("Display mode"))
+			.setDesc(
+				t(
+					"Minimal: favicon and address, almost no network requests. Full: title, description and address. Site data: only what the site returned, without the address."
+				)
+			)
 			.addDropdown((d) =>
 				d
-					.addOptions({ minimal: t.modeMinimal, full: t.modeFull, site: t.modeSite })
+					.addOptions({ minimal: t("Minimal"), full: t("Full"), site: t("Site data only") })
 					.setValue(s.mode)
 					.onChange(async (v) => {
 						s.mode = v as Mode;
-						await this.plugin.saveSettings();
+						await save();
 						this.display();
 					})
 			);
 
 		new Setting(containerEl)
-			.setName(t.imageName)
-			.setDesc(t.imageDesc)
+			.setName(t("Show site image"))
+			.setDesc(t("Works in Full and Site data modes. The image is shown above the card, uncropped."))
 			.setDisabled(s.mode === "minimal")
 			.addToggle((tg) =>
 				tg.setValue(s.showImage).onChange(async (v) => {
 					s.showImage = v;
-					await this.plugin.saveSettings();
+					await save();
 				})
 			);
 
 		new Setting(containerEl)
-			.setName(t.iconName)
-			.setDesc(t.iconDesc)
+			.setName(t("Favicon source"))
+			.setDesc(
+				t(
+					"Directly: requests go only to the linked site. Google and DuckDuckGo are more reliable but learn the list of domains in your notes."
+				)
+			)
 			.addDropdown((d) =>
 				d
-					.addOptions({ direct: t.iconDirect, google: "Google", duckduckgo: "DuckDuckGo", none: t.iconNone })
+					.addOptions({
+						direct: t("Directly from the site"),
+						google: "Google",
+						duckduckgo: "DuckDuckGo",
+						none: t("Don't load (globe icon)"),
+					})
 					.setValue(s.iconSource)
 					.onChange(async (v) => {
 						s.iconSource = v as IconSource;
-						await this.plugin.saveSettings();
+						await save();
 					})
 			);
 
-		new Setting(containerEl).setName(t.livePreviewName).addToggle((tg) =>
+		new Setting(containerEl).setName(t("Cards in Live Preview")).addToggle((tg) =>
 			tg.setValue(s.livePreview).onChange(async (v) => {
 				s.livePreview = v;
-				await this.plugin.saveSettings();
+				await save();
 			})
 		);
 
 		new Setting(containerEl)
-			.setName(t.collapseName)
-			.setDesc(t.collapseDesc)
+			.setName(t("Collapse card when the cursor is on its line"))
+			.setDesc(t("Off: the card stays visible; use the pencil button to edit the link text."))
 			.addToggle((tg) =>
 				tg.setValue(s.collapseOnCursor).onChange(async (v) => {
 					s.collapseOnCursor = v;
-					await this.plugin.saveSettings();
+					await save();
 				})
 			);
 
-		new Setting(containerEl).setName(t.readingName).addToggle((tg) =>
+		new Setting(containerEl).setName(t("Cards in Reading view")).addToggle((tg) =>
 			tg.setValue(s.readingView).onChange(async (v) => {
 				s.readingView = v;
-				await this.plugin.saveSettings();
+				await save();
 			})
 		);
 
-		const links = Object.keys(this.plugin.cache.meta).length;
-		const icons = Object.keys(this.plugin.cache.icons).length;
 		new Setting(containerEl)
-			.setName(t.cacheName)
-			.setDesc(t.cacheDesc(links, icons))
+			.setName(t("Cards in Canvas"))
+			.setDesc(t("Replace link nodes on canvases with cards."))
+			.addToggle((tg) =>
+				tg.setValue(s.canvasCards).onChange(async (v) => {
+					s.canvasCards = v;
+					await save();
+					new Notice(t("Reopen open canvases to apply this setting."));
+				})
+			);
+
+		new Setting(containerEl)
+			.setName(t("Embed YouTube in Canvas"))
+			.setDesc(t("Keep the native embedded player for YouTube links on Canvas instead of showing a card."))
+			.addToggle((tg) =>
+				tg.setValue(s.youtubeCanvasEmbed).onChange(async (v) => {
+					s.youtubeCanvasEmbed = v;
+					await save(false);
+					new Notice(t("Reopen open canvases to apply this setting."));
+				})
+			);
+
+		new Setting(containerEl)
+			.setName(t("Cache"))
+			.setDesc(
+				t("Kept in memory only and cleared when Obsidian closes. Nothing is saved to disk. Links: {{links}}", {
+					links: this.plugin.cacheSize,
+				})
+			)
 			.addButton((b) =>
 				b
-					.setButtonText(t.cacheClear)
+					.setButtonText(t("Clear"))
 					.setWarning()
 					.onClick(() => {
 						this.plugin.clearCache();
-						new Notice(t.cacheCleared);
+						new Notice(t("Link card cache cleared"));
 						this.display();
 					})
+			);
+
+		new Setting(containerEl).setName(t("Clean links")).setHeading();
+
+		new Setting(containerEl)
+			.setName(t("Enable clean links"))
+			.setDesc(
+				t(
+					"Strips tracking parameters (utm_*, fbclid, igsh, gclid, si…) from URLs. Functional parameters like YouTube's ?v= are kept."
+				)
+			)
+			.addToggle((tg) =>
+				tg.setValue(s.cleanLinks).onChange(async (v) => {
+					s.cleanLinks = v;
+					await save(false);
+					this.display();
+				})
+			);
+
+		if (s.cleanLinks) {
+			new Setting(containerEl)
+				.setName(t("Clean links on paste"))
+				.setDesc(
+					t("Strips tracking parameters the moment you paste a link. Rich content copied from a web page is left alone.")
+				)
+				.addToggle((tg) =>
+					tg.setValue(s.cleanOnPaste).onChange(async (v) => {
+						s.cleanOnPaste = v;
+						await save(false);
+					})
+				);
+
+			new Setting(containerEl)
+				.setName(t("Restore Threads / Instagram share links"))
+				.setDesc(
+					t(
+						"Links like threads.com/share/XXXX hide the tracking code in the path; the real post URL can only be asked from the site. This is the only part of clean links that uses the network."
+					)
+				)
+				.addToggle((tg) =>
+					tg.setValue(s.expandShareLinks).onChange(async (v) => {
+						s.expandShareLinks = v;
+						await save(false);
+					})
+				);
+
+			new Setting(containerEl)
+				.setName(t("Extra parameters to remove"))
+				.setDesc(t("Comma separated, e.g. my_ref, src_id"))
+				.addText((tx) =>
+					tx
+						.setPlaceholder("my_ref, src_id")
+						.setValue(s.cleanExtra)
+						.onChange(async (v) => {
+							s.cleanExtra = v;
+							await save(false);
+						})
+				);
+
+			new Setting(containerEl)
+				.setName(t("Parameters to always keep"))
+				.setDesc(t("Comma separated. Never removed, even if blacklisted."))
+				.addText((tx) =>
+					tx
+						.setPlaceholder("ref, source")
+						.setValue(s.cleanKeep)
+						.onChange(async (v) => {
+							s.cleanKeep = v;
+							await save(false);
+						})
+				);
+		}
+
+		new Setting(containerEl)
+			.setName(t("Auto-insert Threads post text"))
+			.setDesc(t("When pasting a Threads link, fetch the post text and insert it on the line below."))
+			.addToggle((tg) =>
+				tg.setValue(s.threadsPasteInsert).onChange(async (v) => {
+					s.threadsPasteInsert = v;
+					await save(false);
+				})
 			);
 	}
 }

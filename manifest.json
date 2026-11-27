@@ -1,9 +1,9 @@
 {
 	"id": "quick-link-cards",
 	"name": "Quick Link Cards",
-	"version": "1.0.1",
+	"version": "2.0.0",
 	"minAppVersion": "1.4.0",
-	"description": "Turn a link on its own line into a preview card with the site image, title and description. Edit, open or copy the link from the card.",
+	"description": "Turn a link on its own line into a rich preview card with image, title and description, in notes and on canvases. Also cleans tracking parameters from links.",
 	"author": "gooozmen",
 	"authorUrl": "https://github.com/gooozmen",
 	"isDesktopOnly": false
