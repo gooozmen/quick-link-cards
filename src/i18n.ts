@@ -23,14 +23,13 @@ const en = {
 		"Directly: requests go only to the linked site. Google and DuckDuckGo are more reliable but learn the list of domains in your notes.",
 	iconDirect: "Directly from the site",
 	iconNone: "Don't load (globe icon)",
-	ttlName: "Cache lifetime (days)",
-	ttlDesc: (n: number) => `How often titles and descriptions are refreshed. Now: ${n}`,
 	livePreviewName: "Cards in Live Preview",
 	readingName: "Cards in Reading view",
 	collapseName: "Collapse card when the cursor is on its line",
 	collapseDesc: "Off: the card stays visible; use the pencil button to edit the link text.",
 	cacheName: "Cache",
-	cacheDesc: (links: number, icons: number) => `Links: ${links}, icons: ${icons}`,
+	cacheDesc: (links: number, icons: number) =>
+		`Kept in memory only and cleared when Obsidian closes. Nothing is saved to disk. Links: ${links}, icons: ${icons}`,
 	cacheClear: "Clear",
 	cacheCleared: "Cache cleared",
 };
@@ -60,14 +59,13 @@ const ru: Strings = {
 		"«Напрямую с сайта» — запрос идёт только на сам сайт. Google и DuckDuckGo надёжнее, но узнают список доменов из ваших заметок.",
 	iconDirect: "Напрямую с сайта",
 	iconNone: "Не загружать (значок глобуса)",
-	ttlName: "Срок хранения кэша (дни)",
-	ttlDesc: (n) => `Через сколько дней обновлять заголовки и описания. Сейчас: ${n}`,
 	livePreviewName: "Карточки в Live Preview",
 	readingName: "Карточки в режиме чтения",
 	collapseName: "Сворачивать карточку при курсоре на строке",
 	collapseDesc: "Выключено: карточка не сворачивается, текст ссылки правится кнопкой карандаша.",
 	cacheName: "Кэш",
-	cacheDesc: (links, icons) => `Ссылок: ${links}, иконок: ${icons}`,
+	cacheDesc: (links, icons) =>
+		`Хранится только в памяти и стирается при закрытии Obsidian, на диск ничего не сохраняется. Ссылок: ${links}, иконок: ${icons}`,
 	cacheClear: "Очистить",
 	cacheCleared: "Кэш очищен",
 };

@@ -1,6 +1,5 @@
 import {
 	App,
-	debounce,
 	Editor,
 	MarkdownPostProcessorContext,
 	MarkdownView,
@@ -35,8 +34,12 @@ interface IconEntry {
 	fetchedAt: number;
 }
 
+/** Only settings are written to disk. Link data lives in memory and is gone when Obsidian closes. */
 interface PluginData {
 	settings: Settings;
+}
+
+interface MemoryCache {
 	meta: Record<string, LinkMeta>;
 	icons: Record<string, IconEntry>;
 }
@@ -59,6 +62,7 @@ const MAX_META_ENTRIES = 3000;
 export default class QuickLinkCardsPlugin extends Plugin {
 	data!: PluginData;
 	settings!: Settings;
+	cache: MemoryCache = { meta: {}, icons: {} };
 	/** Bumped to force every card widget to re-render. */
 	version = 0;
 	/** Live Preview line whose source was opened with the pencil button. */
@@ -67,17 +71,13 @@ export default class QuickLinkCardsPlugin extends Plugin {
 	private limiter = new Limiter(4);
 	private inflight = new Map<string, Promise<boolean>>();
 	private iconInflight = new Map<string, Promise<void>>();
-	requestSave = debounce(() => void this.saveData(this.data), 1500, true);
 
 	async onload() {
-		const saved = ((await this.loadData()) ?? {}) as Partial<PluginData>;
-		this.data = {
-			settings: { ...DEFAULT_SETTINGS, ...(saved.settings ?? {}) },
-			meta: saved.meta ?? {},
-			icons: saved.icons ?? {},
-		};
+		const saved = ((await this.loadData()) ?? {}) as Partial<PluginData> & { meta?: unknown; icons?: unknown };
+		this.data = { settings: { ...DEFAULT_SETTINGS, ...(saved.settings ?? {}) } };
 		this.settings = this.data.settings;
-		this.pruneCache();
+		// Older versions stored the link cache in data.json – drop it.
+		if (saved.meta || saved.icons) await this.saveData(this.data);
 
 		this.registerEditorExtension(cardsExtension(this));
 		this.registerMarkdownPostProcessor((el, ctx) => this.processReading(el, ctx));
@@ -90,13 +90,13 @@ export default class QuickLinkCardsPlugin extends Plugin {
 	}
 
 	onunload() {
-		void this.saveData(this.data);
+		this.cache = { meta: {}, icons: {} };
 	}
 
 	// ----- cache -----
 
 	getMeta(url: string): LinkMeta | undefined {
-		return this.data.meta[url];
+		return this.cache.meta[url];
 	}
 
 	private iconKey(url: string): string | null {
@@ -107,18 +107,18 @@ export default class QuickLinkCardsPlugin extends Plugin {
 
 	getIconSrc(url: string): string | undefined {
 		const key = this.iconKey(url);
-		return (key && this.data.icons[key]?.data) || undefined;
+		return (key && this.cache.icons[key]?.data) || undefined;
 	}
 
 	private metaStale(url: string): boolean {
-		const m = this.data.meta[url];
+		const m = this.cache.meta[url];
 		if (!m) return true;
 		const ttl = m.error ? RETRY_AFTER_ERROR : this.settings.ttlDays * DAY;
 		return Date.now() - m.fetchedAt > ttl;
 	}
 
 	private iconStale(key: string): boolean {
-		const i = this.data.icons[key];
+		const i = this.cache.icons[key];
 		if (!i) return true;
 		return Date.now() - i.fetchedAt > (i.data ? ICON_TTL : RETRY_AFTER_ERROR);
 	}
@@ -144,7 +144,7 @@ export default class QuickLinkCardsPlugin extends Plugin {
 	private async doEnsure(url: string): Promise<boolean> {
 		let changed = false;
 		if (this.settings.mode !== "minimal" && this.metaStale(url)) {
-			this.data.meta[url] = await fetchMeta(url);
+			this.cache.meta[url] = await fetchMeta(url);
 			changed = true;
 		}
 		const key = this.iconKey(url);
@@ -157,7 +157,7 @@ export default class QuickLinkCardsPlugin extends Plugin {
 			await p;
 			changed = true;
 		}
-		if (changed) this.requestSave();
+		if (changed) this.pruneCache();
 		return changed;
 	}
 
@@ -172,31 +172,29 @@ export default class QuickLinkCardsPlugin extends Plugin {
 				data = await fetchIcon(`https://icons.duckduckgo.com/ip3/${u.hostname}.ico`);
 				break;
 			case "direct": {
-				const declared = this.data.meta[url]?.icon;
+				const declared = this.cache.meta[url]?.icon;
 				if (declared) data = await fetchIcon(declared);
 				if (!data) data = await fetchIcon(`${u.origin}/favicon.ico`);
 				if (!data && !declared) {
 					const meta = await fetchMeta(url);
-					if (!meta.error) this.data.meta[url] = meta;
+					if (!meta.error) this.cache.meta[url] = meta;
 					if (meta.icon) data = await fetchIcon(meta.icon);
 				}
 				break;
 			}
 		}
-		this.data.icons[key] = { data, fetchedAt: Date.now() };
+		this.cache.icons[key] = { data, fetchedAt: Date.now() };
 	}
 
 	private pruneCache() {
-		const entries = Object.entries(this.data.meta);
+		const entries = Object.entries(this.cache.meta);
 		if (entries.length <= MAX_META_ENTRIES) return;
 		entries.sort((a, b) => b[1].fetchedAt - a[1].fetchedAt);
-		this.data.meta = Object.fromEntries(entries.slice(0, MAX_META_ENTRIES));
+		this.cache.meta = Object.fromEntries(entries.slice(0, MAX_META_ENTRIES));
 	}
 
 	clearCache() {
-		this.data.meta = {};
-		this.data.icons = {};
-		void this.saveData(this.data);
+		this.cache = { meta: {}, icons: {} };
 		this.refreshAll();
 	}
 
@@ -224,12 +222,11 @@ export default class QuickLinkCardsPlugin extends Plugin {
 		for (const line of text.split("\n")) {
 			const link = parseLinkLine(line);
 			if (!link) continue;
-			delete this.data.meta[link.url];
+			delete this.cache.meta[link.url];
 			const key = this.iconKey(link.url);
-			if (key) delete this.data.icons[key];
+			if (key) delete this.cache.icons[key];
 			count++;
 		}
-		this.requestSave();
 		this.refreshAll();
 		new Notice(count ? t.refreshing(count) : t.noCards);
 	}
@@ -346,20 +343,6 @@ class QuickLinkCardsSettingTab extends PluginSettingTab {
 					})
 			);
 
-		new Setting(containerEl)
-			.setName(t.ttlName)
-			.setDesc(t.ttlDesc(s.ttlDays))
-			.addSlider((sl) =>
-				sl
-					.setLimits(1, 90, 1)
-					.setValue(s.ttlDays)
-					.setDynamicTooltip()
-					.onChange(async (v) => {
-						s.ttlDays = v;
-						await this.plugin.saveData(this.plugin.data);
-					})
-			);
-
 		new Setting(containerEl).setName(t.livePreviewName).addToggle((tg) =>
 			tg.setValue(s.livePreview).onChange(async (v) => {
 				s.livePreview = v;
@@ -384,8 +367,8 @@ class QuickLinkCardsSettingTab extends PluginSettingTab {
 			})
 		);
 
-		const links = Object.keys(this.plugin.data.meta).length;
-		const icons = Object.keys(this.plugin.data.icons).length;
+		const links = Object.keys(this.plugin.cache.meta).length;
+		const icons = Object.keys(this.plugin.cache.icons).length;
 		new Setting(containerEl)
 			.setName(t.cacheName)
 			.setDesc(t.cacheDesc(links, icons))

@@ -19,7 +19,7 @@ Each card shows the site image (on top, never cropped), favicon, title, descript
 - The card **stays visible when the cursor reaches its line** (optional: collapse to source instead).
 - Three display modes: *Minimal* (favicon + address), *Full* (title, description, address), *Site data only*.
 - YouTube and YouTube Shorts thumbnails, redirect-following for short links (`pin.it`, etc.).
-- Favicons are cached offline as data URLs; titles/descriptions are cached for a configurable number of days.
+- Titles, descriptions and favicons are cached **in memory only** — nothing is written to disk, and the cache is cleared when Obsidian closes.
 - Command: **Refresh link previews in current note**.
 - Interface in English and Russian (follows Obsidian's language).
 
@@ -33,7 +33,7 @@ To build a card the plugin makes requests **only for links that are in your note
 - Favicons are loaded **directly from the linked site** by default. You can switch to Google or DuckDuckGo favicon services in settings — those services will then see the domains you link to — or turn favicons off.
 - *Minimal* mode with favicons off makes no network requests at all.
 
-No analytics, no accounts, nothing is sent anywhere else. The cache is stored in the plugin's `data.json` in your vault.
+No analytics, no accounts, nothing is sent anywhere else. Only the plugin settings are saved (in `data.json`); fetched link data is never written to disk.
 
 ## Installation
 
