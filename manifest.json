@@ -1,7 +1,7 @@
 {
 	"id": "quick-link-cards",
 	"name": "Quick Link Cards",
-	"version": "1.0.0",
+	"version": "1.0.1",
 	"minAppVersion": "1.4.0",
 	"description": "Turn a link on its own line into a preview card with the site image, title and description. Edit, open or copy the link from the card.",
 	"author": "gooozmen",
