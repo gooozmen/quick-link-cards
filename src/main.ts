@@ -1,0 +1,403 @@
+import {
+	App,
+	debounce,
+	Editor,
+	MarkdownPostProcessorContext,
+	MarkdownView,
+	Notice,
+	Plugin,
+	PluginSettingTab,
+	Setting,
+	TFile,
+} from "obsidian";
+import type { EditorView } from "@codemirror/view";
+import { renderCard } from "./card";
+import { cardsExtension, refreshEffect } from "./editor";
+import { fetchIcon, fetchMeta, Limiter, LinkMeta } from "./fetch";
+import { t } from "./i18n";
+import { originOf, parseLinkLine } from "./parse";
+
+type Mode = "minimal" | "full" | "site";
+type IconSource = "direct" | "google" | "duckduckgo" | "none";
+
+interface Settings {
+	mode: Mode;
+	showImage: boolean;
+	iconSource: IconSource;
+	ttlDays: number;
+	livePreview: boolean;
+	readingView: boolean;
+	collapseOnCursor: boolean;
+}
+
+interface IconEntry {
+	data: string | null;
+	fetchedAt: number;
+}
+
+interface PluginData {
+	settings: Settings;
+	meta: Record<string, LinkMeta>;
+	icons: Record<string, IconEntry>;
+}
+
+const DEFAULT_SETTINGS: Settings = {
+	mode: "minimal",
+	showImage: false,
+	iconSource: "direct",
+	ttlDays: 7,
+	livePreview: true,
+	readingView: true,
+	collapseOnCursor: false,
+};
+
+const DAY = 24 * 60 * 60 * 1000;
+const ICON_TTL = 30 * DAY;
+const RETRY_AFTER_ERROR = DAY;
+const MAX_META_ENTRIES = 3000;
+
+export default class QuickLinkCardsPlugin extends Plugin {
+	data!: PluginData;
+	settings!: Settings;
+	/** Bumped to force every card widget to re-render. */
+	version = 0;
+	/** Live Preview line whose source was opened with the pencil button. */
+	editingLine: number | null = null;
+
+	private limiter = new Limiter(4);
+	private inflight = new Map<string, Promise<boolean>>();
+	private iconInflight = new Map<string, Promise<void>>();
+	requestSave = debounce(() => void this.saveData(this.data), 1500, true);
+
+	async onload() {
+		const saved = ((await this.loadData()) ?? {}) as Partial<PluginData>;
+		this.data = {
+			settings: { ...DEFAULT_SETTINGS, ...(saved.settings ?? {}) },
+			meta: saved.meta ?? {},
+			icons: saved.icons ?? {},
+		};
+		this.settings = this.data.settings;
+		this.pruneCache();
+
+		this.registerEditorExtension(cardsExtension(this));
+		this.registerMarkdownPostProcessor((el, ctx) => this.processReading(el, ctx));
+		this.addSettingTab(new QuickLinkCardsSettingTab(this.app, this));
+		this.addCommand({
+			id: "refresh-current-note",
+			name: t.cmdRefresh,
+			callback: () => void this.refreshCurrentNote(),
+		});
+	}
+
+	onunload() {
+		void this.saveData(this.data);
+	}
+
+	// ----- cache -----
+
+	getMeta(url: string): LinkMeta | undefined {
+		return this.data.meta[url];
+	}
+
+	private iconKey(url: string): string | null {
+		if (this.settings.iconSource === "none") return null;
+		const origin = originOf(url);
+		return origin ? `${this.settings.iconSource}|${origin}` : null;
+	}
+
+	getIconSrc(url: string): string | undefined {
+		const key = this.iconKey(url);
+		return (key && this.data.icons[key]?.data) || undefined;
+	}
+
+	private metaStale(url: string): boolean {
+		const m = this.data.meta[url];
+		if (!m) return true;
+		const ttl = m.error ? RETRY_AFTER_ERROR : this.settings.ttlDays * DAY;
+		return Date.now() - m.fetchedAt > ttl;
+	}
+
+	private iconStale(key: string): boolean {
+		const i = this.data.icons[key];
+		if (!i) return true;
+		return Date.now() - i.fetchedAt > (i.data ? ICON_TTL : RETRY_AFTER_ERROR);
+	}
+
+	needsFetch(url: string): boolean {
+		if (this.settings.mode !== "minimal" && this.metaStale(url)) return true;
+		const key = this.iconKey(url);
+		return !!key && this.iconStale(key);
+	}
+
+	/** Fetches whatever is missing for `url`. Resolves to true when something changed. */
+	ensure(url: string): Promise<boolean> {
+		const running = this.inflight.get(url);
+		if (running) return running;
+		const p = this.limiter
+			.run(() => this.doEnsure(url))
+			.catch(() => false)
+			.finally(() => this.inflight.delete(url));
+		this.inflight.set(url, p);
+		return p;
+	}
+
+	private async doEnsure(url: string): Promise<boolean> {
+		let changed = false;
+		if (this.settings.mode !== "minimal" && this.metaStale(url)) {
+			this.data.meta[url] = await fetchMeta(url);
+			changed = true;
+		}
+		const key = this.iconKey(url);
+		if (key && this.iconStale(key)) {
+			let p = this.iconInflight.get(key);
+			if (!p) {
+				p = this.loadIcon(url, key).finally(() => this.iconInflight.delete(key));
+				this.iconInflight.set(key, p);
+			}
+			await p;
+			changed = true;
+		}
+		if (changed) this.requestSave();
+		return changed;
+	}
+
+	private async loadIcon(url: string, key: string): Promise<void> {
+		const u = new URL(url);
+		let data: string | null = null;
+		switch (this.settings.iconSource) {
+			case "google":
+				data = await fetchIcon(`https://www.google.com/s2/favicons?domain=${encodeURIComponent(u.hostname)}&sz=64`);
+				break;
+			case "duckduckgo":
+				data = await fetchIcon(`https://icons.duckduckgo.com/ip3/${u.hostname}.ico`);
+				break;
+			case "direct": {
+				const declared = this.data.meta[url]?.icon;
+				if (declared) data = await fetchIcon(declared);
+				if (!data) data = await fetchIcon(`${u.origin}/favicon.ico`);
+				if (!data && !declared) {
+					const meta = await fetchMeta(url);
+					if (!meta.error) this.data.meta[url] = meta;
+					if (meta.icon) data = await fetchIcon(meta.icon);
+				}
+				break;
+			}
+		}
+		this.data.icons[key] = { data, fetchedAt: Date.now() };
+	}
+
+	private pruneCache() {
+		const entries = Object.entries(this.data.meta);
+		if (entries.length <= MAX_META_ENTRIES) return;
+		entries.sort((a, b) => b[1].fetchedAt - a[1].fetchedAt);
+		this.data.meta = Object.fromEntries(entries.slice(0, MAX_META_ENTRIES));
+	}
+
+	clearCache() {
+		this.data.meta = {};
+		this.data.icons = {};
+		void this.saveData(this.data);
+		this.refreshAll();
+	}
+
+	async saveSettings() {
+		await this.saveData(this.data);
+		this.refreshAll();
+	}
+
+	refreshAll() {
+		this.version++;
+		this.app.workspace.iterateAllLeaves((leaf) => {
+			const view = leaf.view;
+			if (!(view instanceof MarkdownView)) return;
+			view.previewMode.rerender(true);
+			const cm = (view.editor as Editor & { cm?: EditorView }).cm;
+			cm?.dispatch({ effects: refreshEffect.of(null) });
+		});
+	}
+
+	private async refreshCurrentNote() {
+		const file = this.app.workspace.getActiveFile();
+		if (!file) return;
+		const text = await this.app.vault.cachedRead(file);
+		let count = 0;
+		for (const line of text.split("\n")) {
+			const link = parseLinkLine(line);
+			if (!link) continue;
+			delete this.data.meta[link.url];
+			const key = this.iconKey(link.url);
+			if (key) delete this.data.icons[key];
+			count++;
+		}
+		this.requestSave();
+		this.refreshAll();
+		new Notice(count ? t.refreshing(count) : t.noCards);
+	}
+
+	// ----- Reading view -----
+
+	private processReading(el: HTMLElement, ctx: MarkdownPostProcessorContext) {
+		if (!this.settings.readingView) return;
+		el.querySelectorAll("p").forEach((p) => {
+			if (p.closest("li, table, .qlc-card")) return;
+			const nodes = Array.from(p.childNodes).filter(
+				(n) => !(n.nodeType === Node.TEXT_NODE && !n.textContent?.trim()) && n.nodeName !== "BR"
+			);
+			if (nodes.length !== 1 || nodes[0].nodeName !== "A") return;
+			const a = nodes[0] as HTMLAnchorElement;
+			if (!a.classList.contains("external-link")) return;
+			const href = a.getAttribute("href");
+			if (!href || !/^https?:\/\//i.test(href)) return;
+			const label = a.textContent?.trim();
+			const text = label && label !== href ? label : undefined;
+			const card = createDiv();
+			p.replaceWith(card);
+			renderCard(this, card, { url: href, text }, () => void this.editFromReading(card, el, ctx, href));
+		});
+	}
+
+	private async editFromReading(card: HTMLElement, section: HTMLElement, ctx: MarkdownPostProcessorContext, url: string) {
+		let lineNo: number | undefined;
+		const info = ctx.getSectionInfo(section);
+		if (info) {
+			const lines = info.text.split("\n");
+			for (let i = info.lineStart; i <= info.lineEnd; i++) {
+				if (parseLinkLine(lines[i] ?? "")?.url === url) {
+					lineNo = i;
+					break;
+				}
+			}
+		}
+
+		const leaf = this.app.workspace.getLeavesOfType("markdown").find((l) => l.view.containerEl.contains(card));
+		if (leaf && leaf.view instanceof MarkdownView && leaf.view.file?.path === ctx.sourcePath) {
+			const view = leaf.view;
+			if (view.getMode() === "preview") {
+				const state = leaf.getViewState();
+				await leaf.setViewState({ ...state, state: { ...state.state, mode: "source" } });
+			}
+			this.app.workspace.setActiveLeaf(leaf, { focus: true });
+			if (lineNo !== undefined) moveCursorToLineEnd(view.editor, lineNo);
+			return;
+		}
+
+		const file = this.app.vault.getAbstractFileByPath(ctx.sourcePath);
+		if (!(file instanceof TFile)) return;
+		const newLeaf = this.app.workspace.getLeaf(false);
+		await newLeaf.openFile(file, { state: { mode: "source" }, active: true });
+		if (lineNo !== undefined && newLeaf.view instanceof MarkdownView) moveCursorToLineEnd(newLeaf.view.editor, lineNo);
+	}
+}
+
+function moveCursorToLineEnd(editor: Editor, line: number) {
+	window.setTimeout(() => {
+		const ch = editor.getLine(line)?.length ?? 0;
+		editor.setCursor({ line, ch });
+		editor.scrollIntoView({ from: { line, ch: 0 }, to: { line, ch } }, true);
+		editor.focus();
+	}, 30);
+}
+
+class QuickLinkCardsSettingTab extends PluginSettingTab {
+	constructor(app: App, private readonly plugin: QuickLinkCardsPlugin) {
+		super(app, plugin);
+	}
+
+	display(): void {
+		const { containerEl } = this;
+		const s = this.plugin.settings;
+		containerEl.empty();
+
+		new Setting(containerEl)
+			.setName(t.modeName)
+			.setDesc(t.modeDesc)
+			.addDropdown((d) =>
+				d
+					.addOptions({ minimal: t.modeMinimal, full: t.modeFull, site: t.modeSite })
+					.setValue(s.mode)
+					.onChange(async (v) => {
+						s.mode = v as Mode;
+						await this.plugin.saveSettings();
+						this.display();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName(t.imageName)
+			.setDesc(t.imageDesc)
+			.setDisabled(s.mode === "minimal")
+			.addToggle((tg) =>
+				tg.setValue(s.showImage).onChange(async (v) => {
+					s.showImage = v;
+					await this.plugin.saveSettings();
+				})
+			);
+
+		new Setting(containerEl)
+			.setName(t.iconName)
+			.setDesc(t.iconDesc)
+			.addDropdown((d) =>
+				d
+					.addOptions({ direct: t.iconDirect, google: "Google", duckduckgo: "DuckDuckGo", none: t.iconNone })
+					.setValue(s.iconSource)
+					.onChange(async (v) => {
+						s.iconSource = v as IconSource;
+						await this.plugin.saveSettings();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName(t.ttlName)
+			.setDesc(t.ttlDesc(s.ttlDays))
+			.addSlider((sl) =>
+				sl
+					.setLimits(1, 90, 1)
+					.setValue(s.ttlDays)
+					.setDynamicTooltip()
+					.onChange(async (v) => {
+						s.ttlDays = v;
+						await this.plugin.saveData(this.plugin.data);
+					})
+			);
+
+		new Setting(containerEl).setName(t.livePreviewName).addToggle((tg) =>
+			tg.setValue(s.livePreview).onChange(async (v) => {
+				s.livePreview = v;
+				await this.plugin.saveSettings();
+			})
+		);
+
+		new Setting(containerEl)
+			.setName(t.collapseName)
+			.setDesc(t.collapseDesc)
+			.addToggle((tg) =>
+				tg.setValue(s.collapseOnCursor).onChange(async (v) => {
+					s.collapseOnCursor = v;
+					await this.plugin.saveSettings();
+				})
+			);
+
+		new Setting(containerEl).setName(t.readingName).addToggle((tg) =>
+			tg.setValue(s.readingView).onChange(async (v) => {
+				s.readingView = v;
+				await this.plugin.saveSettings();
+			})
+		);
+
+		const links = Object.keys(this.plugin.data.meta).length;
+		const icons = Object.keys(this.plugin.data.icons).length;
+		new Setting(containerEl)
+			.setName(t.cacheName)
+			.setDesc(t.cacheDesc(links, icons))
+			.addButton((b) =>
+				b
+					.setButtonText(t.cacheClear)
+					.setWarning()
+					.onClick(() => {
+						this.plugin.clearCache();
+						new Notice(t.cacheCleared);
+						this.display();
+					})
+			);
+	}
+}
