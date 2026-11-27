@@ -14,7 +14,7 @@ import { renderCard } from "./card";
 import { cardsExtension, refreshEffect } from "./editor";
 import { fetchIcon, fetchMeta, Limiter, LinkMeta } from "./fetch";
 import { t } from "./i18n";
-import { originOf, parseLinkLine } from "./parse";
+import { LinkLine, originOf, parseLinkLine } from "./parse";
 
 type Mode = "minimal" | "full" | "site";
 type IconSource = "direct" | "google" | "duckduckgo" | "none";
@@ -237,19 +237,34 @@ export default class QuickLinkCardsPlugin extends Plugin {
 		if (!this.settings.readingView) return;
 		el.querySelectorAll("p").forEach((p) => {
 			if (p.closest("li, table, .qlc-card")) return;
-			const nodes = Array.from(p.childNodes).filter(
-				(n) => !(n.nodeType === Node.TEXT_NODE && !n.textContent?.trim()) && n.nodeName !== "BR"
-			);
-			if (nodes.length !== 1 || nodes[0].nodeName !== "A") return;
-			const a = nodes[0] as HTMLAnchorElement;
-			if (!a.classList.contains("external-link")) return;
-			const href = a.getAttribute("href");
-			if (!href || !/^https?:\/\//i.test(href)) return;
-			const label = a.textContent?.trim();
-			const text = label && label !== href ? label : undefined;
-			const card = createDiv();
-			p.replaceWith(card);
-			renderCard(this, card, { url: href, text }, () => void this.editFromReading(card, el, ctx, href));
+
+			// Lines that follow each other without a blank line end up in one <p>, separated by <br>.
+			// Split the paragraph into those lines and turn every line that is a lone link into a card.
+			const lines: ChildNode[][] = [[]];
+			for (const node of Array.from(p.childNodes)) {
+				if (node.nodeName === "BR") lines.push([]);
+				else lines[lines.length - 1].push(node);
+			}
+			const links = lines.map(loneLink);
+			if (!links.some(Boolean)) return;
+
+			const parts: HTMLElement[] = [];
+			let textPara: HTMLElement | null = null;
+			lines.forEach((nodes, i) => {
+				const link = links[i];
+				if (link) {
+					textPara = null;
+					const card = createDiv();
+					parts.push(card);
+					renderCard(this, card, link, () => void this.editFromReading(card, el, ctx, link.url));
+					return;
+				}
+				if (!nodes.some((n) => n.textContent?.trim() || n.nodeType !== Node.TEXT_NODE)) return;
+				if (textPara) textPara.appendChild(createEl("br"));
+				else parts.push((textPara = createEl("p")));
+				for (const n of nodes) textPara.appendChild(n);
+			});
+			p.replaceWith(...parts);
 		});
 	}
 
@@ -284,6 +299,18 @@ export default class QuickLinkCardsPlugin extends Plugin {
 		await newLeaf.openFile(file, { state: { mode: "source" }, active: true });
 		if (lineNo !== undefined && newLeaf.view instanceof MarkdownView) moveCursorToLineEnd(newLeaf.view.editor, lineNo);
 	}
+}
+
+/** The link of a rendered line that contains nothing but one external http(s) link. */
+function loneLink(nodes: ChildNode[]): LinkLine | null {
+	const meaningful = nodes.filter((n) => !(n.nodeType === Node.TEXT_NODE && !n.textContent?.trim()));
+	if (meaningful.length !== 1 || meaningful[0].nodeName !== "A") return null;
+	const a = meaningful[0] as HTMLAnchorElement;
+	if (!a.classList.contains("external-link")) return null;
+	const href = a.getAttribute("href");
+	if (!href || !/^https?:\/\//i.test(href)) return null;
+	const label = a.textContent?.trim();
+	return { url: href, text: label && label !== href ? label : undefined };
 }
 
 function moveCursorToLineEnd(editor: Editor, line: number) {
