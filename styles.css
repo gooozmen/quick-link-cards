@@ -9,8 +9,7 @@
 	display: grid;
 	grid-template-columns: auto minmax(0, 1fr) auto;
 	align-items: center;
-	column-gap: 12px;
-	row-gap: 0;
+	gap: 0 12px;
 	margin: 6px 0;
 	padding: var(--qlc-pad-y) var(--qlc-pad-r) var(--qlc-pad-y) var(--qlc-pad-l);
 	min-width: 0;
@@ -27,7 +26,6 @@
 	-webkit-touch-callout: none;
 	line-height: 1.35;
 	white-space: normal;
-	text-indent: 0;
 	transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
@@ -45,16 +43,16 @@
 }
 
 /* ----- Image on top, uncropped ----- */
-.qlc-thumb {
+.qlc-card .qlc-thumb.qlc-thumb {
 	grid-column: 1 / -1;
 	order: -1;
 	display: block;
-	width: calc(100% + var(--qlc-pad-l) + var(--qlc-pad-r)) !important;
-	max-width: none !important;
-	height: auto !important;
+	width: calc(100% + var(--qlc-pad-l) + var(--qlc-pad-r));
+	max-width: none;
+	height: auto;
 	max-height: 420px;
 	object-fit: contain;
-	margin: calc(-1 * var(--qlc-pad-y)) calc(-1 * var(--qlc-pad-r)) var(--qlc-pad-y) calc(-1 * var(--qlc-pad-l)) !important;
+	margin: calc(-1 * var(--qlc-pad-y)) calc(-1 * var(--qlc-pad-r)) var(--qlc-pad-y) calc(-1 * var(--qlc-pad-l));
 	background: var(--background-primary-alt, rgba(0, 0, 0, 0.25));
 	border-bottom: 1px solid var(--background-modifier-border);
 	border-radius: 0;
@@ -73,12 +71,12 @@
 	color: var(--text-muted);
 	flex-shrink: 0;
 }
-.qlc-icon img {
+.qlc-card .qlc-icon img {
 	width: 20px;
 	height: 20px;
 	object-fit: contain;
 	border-radius: 4px;
-	margin: 0 !important;
+	margin: 0;
 }
 .qlc-icon svg {
 	width: 18px;
@@ -208,13 +206,13 @@
 	align-content: end;
 	transition: none;
 }
-.qlc-card--canvas:has(.qlc-thumb) {
+.qlc-card--canvas.qlc-card--thumb {
 	grid-template-rows: minmax(0, 1fr) auto;
 	align-content: stretch;
 }
-.qlc-card--canvas .qlc-thumb {
+.qlc-card.qlc-card--canvas .qlc-thumb.qlc-thumb {
 	align-self: stretch;
-	height: 100% !important;
+	height: 100%;
 	max-height: none;
 	min-height: 0;
 	object-fit: cover;
@@ -234,9 +232,9 @@
 }
 .is-phone .qlc-card {
 	--qlc-pad-l: 12px;
-	column-gap: 10px;
+	gap: 0 10px;
 }
-.is-phone .qlc-thumb {
+.is-phone .qlc-card .qlc-thumb.qlc-thumb {
 	max-height: 300px;
 }
 .is-phone .qlc-icon {

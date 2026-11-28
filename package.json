@@ -1,23 +1,35 @@
 {
 	"name": "quick-link-cards",
-	"version": "2.0.0",
+	"version": "2.0.1",
 	"description": "Obsidian plugin: preview cards for links on their own line.",
 	"main": "main.js",
 	"scripts": {
 		"dev": "node esbuild.config.mjs",
 		"build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production"
 	},
-	"keywords": ["obsidian", "plugin", "links", "preview", "cards"],
+	"keywords": [
+		"obsidian",
+		"plugin",
+		"links",
+		"preview",
+		"cards"
+	],
 	"author": "gooozmen",
 	"license": "MIT",
 	"devDependencies": {
 		"@codemirror/language": "^6.10.0",
 		"@codemirror/state": "^6.4.0",
 		"@codemirror/view": "^6.26.0",
+		"@eslint/js": "^10.0.1",
 		"@types/node": "^20.0.0",
 		"esbuild": "0.21.5",
+		"eslint": "^9.39.5",
+		"eslint-plugin-obsidianmd": "^0.6.0",
+		"globals": "^17.14.0",
+		"jiti": "^2.7.0",
 		"obsidian": "latest",
 		"tslib": "2.6.2",
-		"typescript": "5.4.5"
+		"typescript": "5.4.5",
+		"typescript-eslint": "^8.74.0"
 	}
 }

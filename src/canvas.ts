@@ -35,7 +35,7 @@ export class CanvasCards {
 	private sync(): void {
 		if (!this.plugin.settings.canvasCards) return;
 		this.plugin.app.workspace.getLeavesOfType("canvas").forEach((leaf: WorkspaceLeaf) => {
-			if (leaf.view) this.attach(leaf.view as CanvasViewLike);
+			if (leaf.view) this.attach(leaf.view);
 		});
 		// Only drop observers whose canvas DOM left the document (background tabs keep theirs).
 		for (const [view, cleanup] of this.observers) {

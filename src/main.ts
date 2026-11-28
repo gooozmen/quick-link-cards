@@ -121,10 +121,10 @@ export default class QuickLinkCardsPlugin extends Plugin {
 
 		this.registerEditorExtension(cardsExtension(this));
 		const endDrag = () => this.endDrag();
-		this.registerDomEvent(document, "mouseup", endDrag);
-		this.registerDomEvent(document, "touchend", endDrag);
+		this.registerDomEvent(activeDocument, "mouseup", endDrag);
+		this.registerDomEvent(activeDocument, "touchend", endDrag);
 		// iOS sends only touchcancel when the system takes over a gesture.
-		this.registerDomEvent(document, "touchcancel", endDrag);
+		this.registerDomEvent(activeDocument, "touchcancel", endDrag);
 
 		this.canvas = new CanvasCards(this);
 		this.canvas.start();

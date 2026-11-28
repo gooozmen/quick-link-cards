@@ -1,8 +1,10 @@
 /*
  * Strings are written in English in the code: t("Copy link"). English is the key itself,
  * so a missing translation can never break the UI. The language follows Obsidian's interface
- * language (localStorage "language"; empty = English). Approach taken from Link Card Preview.
+ * language (getLanguage(); English when unknown). Approach taken from Link Card Preview.
  */
+
+import { getLanguage } from "obsidian";
 
 const RU: Record<string, string> = {
 	// card
@@ -95,11 +97,7 @@ const RU: Record<string, string> = {
 };
 
 function language(): string {
-	try {
-		return window.localStorage.getItem("language") || "en";
-	} catch {
-		return "en";
-	}
+	return getLanguage() || "en";
 }
 
 export function t(key: string, vars?: Record<string, string | number>): string {

@@ -48,9 +48,9 @@ function withTimeout<T>(p: Promise<T>, ms = TIMEOUT_MS): Promise<T> {
 				window.clearTimeout(timer);
 				resolve(v);
 			},
-			(e) => {
+			(e: unknown) => {
 				window.clearTimeout(timer);
-				reject(e);
+				reject(e instanceof Error ? e : new Error(String(e)));
 			}
 		);
 	});
@@ -66,11 +66,11 @@ export function header(res: RequestUrlResponse, name: string): string {
  * Desktop fallback through Node's http(s) client. Some sites drop connections from Obsidian's
  * Chromium network stack (net::ERR_CONNECTION_CLOSED) but answer a plain TLS client fine.
  */
-function nodeGet(url: string, headers: Record<string, string>): Promise<RequestUrlResponse> {
+async function nodeGet(url: string, headers: Record<string, string>): Promise<RequestUrlResponse> {
+	if (!Platform.isDesktopApp) throw new Error("Node networking is desktop-only");
+	// Loaded lazily so the plugin still starts on mobile, where Node modules do not exist.
+	const mod = new URL(url).protocol === "http:" ? await import("http") : await import("https");
 	return new Promise((resolve, reject) => {
-		const u = new URL(url);
-		// eslint-disable-next-line @typescript-eslint/no-var-requires
-		const mod = require(u.protocol === "http:" ? "http" : "https") as typeof import("https");
 		const req = mod.get(url, { headers, timeout: TIMEOUT_MS }, (res) => {
 			const chunks: Buffer[] = [];
 			let size = 0;
@@ -80,7 +80,7 @@ function nodeGet(url: string, headers: Record<string, string>): Promise<RequestU
 			});
 			res.on("end", () => {
 				const buf = Buffer.concat(chunks);
-				const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer;
+				const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
 				const hdrs: Record<string, string> = {};
 				for (const [k, v] of Object.entries(res.headers)) if (v !== undefined) hdrs[k] = Array.isArray(v) ? v.join(", ") : String(v);
 				const text = buf.toString("utf8");
@@ -90,9 +90,9 @@ function nodeGet(url: string, headers: Record<string, string>): Promise<RequestU
 					arrayBuffer: ab,
 					text,
 					get json() {
-						return JSON.parse(text);
+						return JSON.parse(text) as unknown;
 					},
-				} as RequestUrlResponse);
+				});
 			});
 			res.on("error", reject);
 		});

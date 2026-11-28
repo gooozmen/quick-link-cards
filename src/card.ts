@@ -60,6 +60,11 @@ export function renderCard(plugin: QuickLinkCardsPlugin, el: HTMLElement, link: 
 		const img = el.createEl("img", { cls: "qlc-thumb" });
 		img.alt = "";
 		img.decoding = "async";
+		el.addClass("qlc-card--thumb");
+		const dropImage = () => {
+			img.remove();
+			el.removeClass("qlc-card--thumb");
+		};
 		img.referrerPolicy = "no-referrer";
 		if (!opts.canvas) img.loading = "lazy";
 		let proxied = false;
@@ -67,12 +72,12 @@ export function renderCard(plugin: QuickLinkCardsPlugin, el: HTMLElement, link: 
 			proxied = true;
 			void plugin.proxiedImage(imageUrl, url).then((blobUrl) => {
 				if (blobUrl) img.src = blobUrl;
-				else img.remove();
+				else dropImage();
 			});
 		};
-		img.onerror = () => (proxied ? img.remove() : viaPlugin());
+		img.onerror = () => (proxied ? dropImage() : viaPlugin());
 		img.onload = () => {
-			if (img.naturalWidth <= LOGO_MAX_SIDE && img.naturalHeight <= LOGO_MAX_SIDE) img.remove();
+			if (img.naturalWidth <= LOGO_MAX_SIDE && img.naturalHeight <= LOGO_MAX_SIDE) dropImage();
 			else if (img.naturalHeight > img.naturalWidth * 1.15) el.addClass("qlc-card--portrait");
 		};
 		if (needsImageProxy(imageUrl)) viaPlugin();
