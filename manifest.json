@@ -1,7 +1,7 @@
 {
 	"id": "quick-link-cards",
 	"name": "Quick Link Cards",
-	"version": "2.0.1",
+	"version": "2.0.2",
 	"minAppVersion": "1.8.7",
 	"description": "Turn a link on its own line into a rich preview card with image, title and description, in notes and on canvases. Also cleans tracking parameters from links.",
 	"author": "gooozmen",

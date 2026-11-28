@@ -1,6 +1,6 @@
 {
 	"name": "quick-link-cards",
-	"version": "2.0.1",
+	"version": "2.0.2",
 	"description": "Obsidian plugin: preview cards for links on their own line.",
 	"main": "main.js",
 	"scripts": {
